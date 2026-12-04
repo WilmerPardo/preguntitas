@@ -40,7 +40,7 @@ El argumento --use-rag habilita la consulta local aunque .env la desactive.
 4. COMANDOS / ATAJOS DE USO (con el agente encendido)
 ------------------------------------------------------------
 - Analizar pantalla y responder pregunta visible:
-    Ctrl + Alt + F10
+    Ctrl + Shift + Espacio
   Si ya hay un análisis en curso, se guarda una solicitud pendiente.
 
 - Abortar de emergencia el movimiento del mouse (Failsafe):
