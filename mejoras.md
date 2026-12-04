@@ -1,0 +1,4 @@
+Priorizar yahoo / bing en buscar_en_internet antes de caer en auto (bajaría la búsqueda de ~6.5s a ~1.7–3s y con mejor tasa de éxito).
+Terminar el ciclo justo tras ejecutar hacer_clic_en_opcion con éxito (ahorras 1 llamada completa a Gemini y ~2–4s por pregunta, además de gastar menos cuota RPD).
+Optimizar la captura de 1600px (quality=90) a 1280px (quality=80) para subir la imagen más rápido manteniendo legible el texto.
+Hacer la búsqueda web inteligente (opcional): dejar que Gemini responda directo si la pregunta es trivial o pedirle buscar en internet solo cuando necesite confirmar un dato (esto bajaría preguntas simples a ~2–3s, o mantener búsqueda obligatoria si prefieres máxima seguridad).

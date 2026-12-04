@@ -1,0 +1,13 @@
+Apuntes de Prueba - Arquitectura de Computadoras y Sistemas Operativos
+
+1. Protocolo MCP (Model Context Protocol):
+El Model Context Protocol (MCP) es un estándar abierto diseñado para conectar modelos de lenguaje con fuentes de datos externas y herramientas locales. El transporte stdio permite que un cliente lance al servidor MCP como un subproceso y se comunique a través de entrada y salida estándar (JSON-RPC).
+
+2. Compensación de DPI en Windows:
+En pantallas de alta densidad (HiDPI) con escalado del 125% o 150%, Windows virtualiza las coordenadas de pantalla para aplicaciones no conscientes de DPI. Al llamar a SetProcessDPIAware() desde user32.dll en Windows, el proceso obtiene las dimensiones físicas reales en píxeles, evitando desfases al mover el cursor o capturar la pantalla.
+
+3. Fragmentación (Chunking) en sistemas RAG:
+Para la recuperación aumentada por generación (RAG), dividir documentos largos en fragmentos de aproximadamente 800 caracteres con un solapamiento (overlap) de 100 caracteres ayuda a preservar el contexto semántico en los límites entre bloques consecutivos.
+
+4. Ley de Amdahl:
+La Ley de Amdahl establece que la mejora máxima de rendimiento (speedup) de un sistema al paralelizar una parte del programa está limitada por la fracción secuencial que no puede paralelizarse.

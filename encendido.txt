@@ -1,0 +1,68 @@
+============================================================
+GUÍA DE ENCENDIDO Y USO - AGENTE VISUAL MCP
+============================================================
+
+1. ABRIR TERMINAL EN LA CARPETA DEL PROYECTO
+------------------------------------------------------------
+cd "c:\Users\andre\OneDrive\Desktop\Programacion\programitas\preguntitas"
+
+
+2. INDEXAR BIBLIOGRAFÍA (cuando agregues o edites PDF/MD/TXT)
+------------------------------------------------------------
+Coloca tus apuntes (.pdf, .md, .txt) dentro de la carpeta:
+  bibliografia\
+
+Luego ejecuta (indexa solo archivos nuevos o modificados):
+  .\.venv\Scripts\python.exe rag_indexer.py
+
+Si quieres reconstruir la base vectorial desde cero:
+  .\.venv\Scripts\python.exe rag_indexer.py --reindex
+
+
+3. ENCENDER EL MCP Y EL AGENTE VISUAL (uso normal)
+------------------------------------------------------------
+Nota: No necesitas ejecutar mcp_server.py por separado;
+agent_client.py lo enciende automáticamente por transporte stdio.
+Por defecto omite la bibliografía local e investiga directo en internet.
+
+Comando directo (solo internet + clic):
+  .\.venv\Scripts\python.exe agent_client.py
+
+Si algún día agregas apuntes y quieres consultar bibliografía local primero:
+  .\.venv\Scripts\python.exe agent_client.py --use-rag
+
+(Alternativa activando primero el entorno virtual en PowerShell):
+  .\.venv\Scripts\Activate.ps1
+  python agent_client.py
+
+
+4. COMANDOS / ATAJOS DE USO (con el agente encendido)
+------------------------------------------------------------
+- Analizar pantalla y responder pregunta visible:
+    Ctrl + Shift + Space
+
+- Abortar de emergencia el movimiento del mouse (Failsafe):
+    Mover rápidamente el cursor a la esquina superior izquierda (0, 0)
+
+- Apagar el agente y cerrar el servidor MCP:
+    Ctrl + C   (en la terminal donde está corriendo)
+
+
+5. COMANDOS EXTRA ÚTILES
+------------------------------------------------------------
+- Ver modelos Gemini disponibles para tu GEMINI_API_KEY:
+    .\.venv\Scripts\python.exe agent_client.py --list-models
+
+- Ejecutar las pruebas del proyecto (RAG + MCP stdio):
+    .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+- Iniciar únicamente el servidor MCP por stdio (para otro cliente MCP):
+    .\.venv\Scripts\python.exe mcp_server.py
+
+
+6. CAMBIAR DE MODELO EN .env
+------------------------------------------------------------
+Edita el archivo .env y ajusta la línea GEMINI_MODEL, por ejemplo:
+  GEMINI_MODEL=gemini-3.5-flash-lite
+  (o GEMINI_MODEL=gemini-4-hydrogen)
+Después guarda .env y reinicia agent_client.py.
