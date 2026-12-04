@@ -11,14 +11,16 @@ import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pymupdf
 from chromadb.api.client import SharedSystemClient
 from ddgs.exceptions import DDGSException
 from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from PIL import Image, ImageDraw
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 if str(PROJECT_DIR) not in sys.path:
@@ -206,6 +208,139 @@ class TestAgentClientHelpers(unittest.TestCase):
             ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen"],
         )
 
+    def test_rag_goes_first_and_click_outcome_ends_conversation(self) -> None:
+        names = ["consultar_bibliografia", "buscar_en_internet", "hacer_clic_en_opcion"]
+        tools = [
+            genai_types.Tool(
+                function_declarations=[genai_types.FunctionDeclaration(name=name) for name in names]
+            )
+        ]
+        capture = agent_client.ScreenCapture(b"jpeg", "image/jpeg", 1920, 1080, 0, 0, 1280, 720)
+        lookup = genai_types.FunctionCall(
+            name="consultar_bibliografia", args={"consulta": "criterio de Tukey"}
+        )
+        click = genai_types.FunctionCall(
+            name="hacer_clic_en_opcion", args={"x": 500, "y": 500, "razonamiento": "Opción B"}
+        )
+        sent_tool_names = []
+
+        async def generate(**kwargs):
+            turn_tools = kwargs["config"].tools
+            sent_tool_names.append([d.name for tool in turn_tools for d in tool.function_declarations])
+            function_call = next(function_calls, None)
+            return SimpleNamespace(
+                function_calls=[function_call] if function_call else [],
+                candidates=[],
+                text="Finalizado",
+            )
+
+        for click_result in (
+            "Clic izquierdo ejecutado en (960, 540).",
+            "Acción abortada por el Failsafe de PyAutoGUI.",
+            TimeoutError(),
+        ):
+            with self.subTest(click_result=click_result):
+                sent_tool_names.clear()
+                function_calls = iter([lookup, click])
+                session = SimpleNamespace(
+                    call_tool=AsyncMock(
+                        side_effect=[
+                            SimpleNamespace(
+                                content=[SimpleNamespace(text="Fórmula de Tukey en los apuntes")],
+                                isError=False,
+                            ),
+                            click_result if isinstance(click_result, Exception) else SimpleNamespace(
+                                content=[SimpleNamespace(text=click_result)], isError=False
+                            ),
+                        ],
+                    )
+                )
+                with patch("agent_client.generate_with_retry", side_effect=generate):
+                    asyncio.run(
+                        agent_client._run_model_conversation(
+                            session, MagicMock(), tools, "modelo", "instrucciones", capture
+                        )
+                    )
+
+                self.assertEqual(sent_tool_names, [names[:1], names])
+                self.assertEqual(
+                    session.call_tool.await_args_list,
+                    [
+                        call("consultar_bibliografia", {"consulta": "criterio de Tukey"}),
+                        call("hacer_clic_en_opcion", {"x": 960, "y": 540, "razonamiento": "Opción B"}),
+                    ],
+                )
+
+    def test_incomplete_answer_and_invalid_coordinates_are_corrected_in_one_cycle(self) -> None:
+        capture = agent_client.ScreenCapture(b"jpeg", "image/jpeg", 1920, 1080, 0, 0, 1600, 900)
+        session = SimpleNamespace(
+            call_tool=AsyncMock(return_value=SimpleNamespace(content=[], isError=False))
+        )
+        responses = [
+            SimpleNamespace(candidates=[], function_calls=[], text="Es la opción B."),
+            SimpleNamespace(
+                candidates=[],
+                function_calls=[
+                    genai_types.FunctionCall(
+                        name="hacer_clic_en_opcion",
+                        args={"x": 1200, "y": 500, "razonamiento": "Opción B"},
+                    )
+                ],
+            ),
+            SimpleNamespace(
+                candidates=[],
+                function_calls=[
+                    genai_types.FunctionCall(
+                        name="hacer_clic_en_opcion",
+                        args={"x": 25, "y": 500, "razonamiento": "Opción B"},
+                    )
+                ],
+            ),
+        ]
+
+        with patch("agent_client.generate_with_retry", side_effect=responses) as generate:
+            asyncio.run(
+                agent_client._run_model_conversation(
+                    session, MagicMock(), [], "modelo", "instrucciones", capture
+                )
+            )
+
+        self.assertEqual(generate.await_count, 3)
+        session.call_tool.assert_awaited_once_with(
+            "hacer_clic_en_opcion", {"x": 48, "y": 540, "razonamiento": "Opción B"}
+        )
+
+    def test_gemini_timeout_skips_extra_primary_retries(self) -> None:
+        async def slow_model(**kwargs):
+            await asyncio.Event().wait()
+
+        generate = AsyncMock(side_effect=slow_model)
+        fake_client = SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate))
+        )
+        with patch("agent_client.GEMINI_TIMEOUT", 0.01), self.assertRaises(TimeoutError):
+            asyncio.run(agent_client.generate_with_retry(fake_client, "modelo", [], MagicMock()))
+        generate.assert_awaited_once()
+
+    def test_aligns_click_to_control_in_the_same_row(self) -> None:
+        image = Image.new("RGB", (1600, 900), "white")
+        draw = ImageDraw.Draw(image)
+        for y in (300, 374, 448):
+            draw.ellipse((122, y - 12, 146, y + 12), outline="black", width=3)
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=85)
+        capture = agent_client.ScreenCapture(
+            buffer.getvalue(), "image/jpeg", 1600, 900, 0, 0, 1600, 900
+        )
+
+        result = agent_client._log_tool_step(
+            "hacer_clic_en_opcion",
+            {"x": 156, "y": 414, "razonamiento": "Opción B", "tipo_objetivo": "control"},
+            capture,
+        )
+
+        self.assertEqual(result, {"x": 134, "y": 374, "razonamiento": "Opción B"})
+
 
 class TestMcpServerTools(unittest.TestCase):
     """Valida el servidor MCP real por stdio y el comportamiento de sus herramientas."""
@@ -214,6 +349,7 @@ class TestMcpServerTools(unittest.TestCase):
         stderr_buf = io.StringIO()
         with (
             patch.object(mcp_server.pyautogui, "size", return_value=(1920, 1080)),
+            patch.object(mcp_server.pyautogui, "position", return_value=(0, 0)),
             patch.object(mcp_server.pyautogui, "moveTo") as mock_move,
             patch.object(mcp_server.pyautogui, "click") as mock_click,
             redirect_stderr(stderr_buf),
@@ -224,8 +360,10 @@ class TestMcpServerTools(unittest.TestCase):
                 razonamiento="Opción B coincide con los apuntes.",
             )
 
-        mock_move.assert_called_once_with(420, 640, duration=0.35)
-        mock_click.assert_called_once_with(button="left")
+        mock_move.assert_called_once_with(
+            420, 640, duration=0.12, tween=mcp_server.pyautogui.easeInOutQuad, _pause=False
+        )
+        mock_click.assert_called_once_with(x=420, y=640, button="left", _pause=False)
         self.assertIn("(420, 640)", result)
         self.assertIn("Opción B coincide con los apuntes.", stderr_buf.getvalue())
 
@@ -238,16 +376,34 @@ class TestMcpServerTools(unittest.TestCase):
             }
             for i in range(1, 6)
         ]
+        fake_results[4]["href"] = "https://scikit-learn.org/stable/user_guide.html"
         with patch("mcp_server.DDGS") as mock_ddgs_cls:
-            mock_ddgs_cls.return_value.text.return_value = fake_results[:4]
+            mock_ddgs_cls.return_value.text.return_value = fake_results
             output = mcp_server.buscar_en_internet("Model Context Protocol")
 
         mock_ddgs_cls.return_value.text.assert_called_once_with(
-            "Model Context Protocol", max_results=4
+            "Model Context Protocol", max_results=8, backend="yahoo,bing"
         )
+        self.assertIn("[Web 1] Resultado 5", output)
         self.assertIn("Resultado 1", output)
-        self.assertIn("https://example.com/4", output)
-        self.assertNotIn("Resultado 5", output)
+        self.assertNotIn("Resultado 4", output)
+
+    def test_buscar_en_internet_falls_back_to_auto(self) -> None:
+        fallback_results = [{"title": "Respaldo", "url": "https://example.com"}]
+        for primary_result in ([], DDGSException("Error temporal")):
+            with self.subTest(primary_result=primary_result), patch("mcp_server.DDGS") as ddgs:
+                search = ddgs.return_value.text
+                search.side_effect = [primary_result, fallback_results]
+                output = mcp_server.buscar_en_internet("consulta de prueba")
+
+                self.assertEqual(
+                    search.call_args_list,
+                    [
+                        call("consulta de prueba", max_results=8, backend="yahoo,bing"),
+                        call("consulta de prueba", max_results=8, backend="auto"),
+                    ],
+                )
+                self.assertIn("https://example.com", output)
 
     def test_buscar_en_internet_handles_no_results_exception(self) -> None:
         with patch("mcp_server.DDGS") as mock_ddgs_cls:

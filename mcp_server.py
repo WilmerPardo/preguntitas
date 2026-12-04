@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
+import re
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Compensación obligatoria de DPI en Windows antes de inicializar librerías GUI.
 if os.name == "nt":
@@ -27,8 +30,26 @@ from rag_indexer import get_chroma_collection  # noqa: E402
 
 # Failsafe obligatorio: mover el mouse a la esquina superior izquierda aborta PyAutoGUI.
 pyautogui.FAILSAFE = True
+# Permite más pasos durante los desplazamientos cortos del cursor.
+pyautogui.MINIMUM_SLEEP = 0.012
 
 mcp = FastMCP("AgenteVisualEscritorio")
+
+ACADEMIC_DOMAIN = re.compile(r"\.(?:edu(?:\.[a-z]{2})?|ac\.[a-z]{2})$")
+TECHNICAL_DOMAINS = (
+    "acm.org",
+    "arxiv.org",
+    "doi.org",
+    "ieee.org",
+    "jmlr.org",
+    "numpy.org",
+    "openreview.net",
+    "pandas.pydata.org",
+    "python.org",
+    "rasbt.github.io",
+    "scikit-learn.org",
+    "scipy.org",
+)
 
 
 def _log_stderr(message: str) -> None:
@@ -85,9 +106,24 @@ def consultar_bibliografia(consulta: str) -> str:
     return "\n\n---\n\n".join(formatted_entries)
 
 
+def _web_source_priority(result: dict[str, str]) -> int:
+    """Da preferencia a sitios académicos y documentación técnica reconocida."""
+    url = result.get("href") or result.get("url") or ""
+    try:
+        host = (urlsplit(url).hostname or "").rstrip(".")
+    except ValueError:
+        return 1
+
+    if ACADEMIC_DOMAIN.search(host) or any(
+        host == domain or host.endswith(f".{domain}") for domain in TECHNICAL_DOMAINS
+    ):
+        return 0
+    return 1
+
+
 @mcp.tool()
 def buscar_en_internet(consulta: str) -> str:
-    """Realiza una búsqueda web en DuckDuckGo limitada a los 4 mejores resultados.
+    """Busca en la web y prioriza publicaciones académicas y documentación técnica.
 
     Args:
         consulta: Consulta de búsqueda para investigar en internet.
@@ -100,7 +136,13 @@ def buscar_en_internet(consulta: str) -> str:
         return "La consulta de búsqueda está vacía."
 
     try:
-        results = DDGS().text(query_text, max_results=4)
+        search = DDGS(timeout=3)
+        try:
+            results = search.text(query_text, max_results=8, backend="yahoo,bing")
+        except DDGSException:
+            results = []
+        if not results:
+            results = search.text(query_text, max_results=8, backend="auto")
     except DDGSException as exc:
         if "no results" in str(exc).lower():
             return "No se encontraron resultados en internet para esa consulta."
@@ -114,7 +156,7 @@ def buscar_en_internet(consulta: str) -> str:
         return "No se encontraron resultados en internet para esa consulta."
 
     formatted: list[str] = []
-    for idx, item in enumerate(results[:4], start=1):
+    for idx, item in enumerate(sorted(results, key=_web_source_priority)[:4], start=1):
         title = item.get("title") or "(Sin título)"
         snippet = item.get("body") or "(Sin fragmento)"
         url = item.get("href") or item.get("url") or "(Sin URL)"
@@ -150,8 +192,12 @@ def hacer_clic_en_opcion(x: int, y: int, razonamiento: str) -> str:
         return msg
 
     try:
-        pyautogui.moveTo(x, y, duration=0.35)
-        pyautogui.click(button="left")
+        start_x, start_y = pyautogui.position()
+        distance = math.hypot(x - start_x, y - start_y)
+        if distance > 10:
+            duration = min(0.20, max(0.12, distance / 6500))
+            pyautogui.moveTo(x, y, duration=duration, tween=pyautogui.easeInOutQuad, _pause=False)
+        pyautogui.click(x=x, y=y, button="left", _pause=False)
     except pyautogui.FailSafeException:
         msg = "Acción abortada por el Failsafe de PyAutoGUI (cursor en esquina superior izquierda)."
         _log_stderr(f"[MCP-Server] {msg}")

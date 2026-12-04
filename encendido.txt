@@ -23,13 +23,14 @@ Si quieres reconstruir la base vectorial desde cero:
 ------------------------------------------------------------
 Nota: No necesitas ejecutar mcp_server.py por separado;
 agent_client.py lo enciende automáticamente por transporte stdio.
-Por defecto omite la bibliografía local e investiga directo en internet.
+Por defecto busca primero en la bibliografía local. Recurre a internet si los
+apuntes no bastan y prioriza documentación oficial y fuentes académicas.
 
-Comando directo (solo internet + clic):
+Comando directo:
   .\.venv\Scripts\python.exe agent_client.py
 
-Si algún día agregas apuntes y quieres consultar bibliografía local primero:
-  .\.venv\Scripts\python.exe agent_client.py --use-rag
+Para buscar directamente en internet, configura ENABLE_LOCAL_RAG=false en .env.
+El argumento --use-rag habilita la consulta local aunque .env la desactive.
 
 (Alternativa activando primero el entorno virtual en PowerShell):
   .\.venv\Scripts\Activate.ps1
@@ -39,7 +40,8 @@ Si algún día agregas apuntes y quieres consultar bibliografía local primero:
 4. COMANDOS / ATAJOS DE USO (con el agente encendido)
 ------------------------------------------------------------
 - Analizar pantalla y responder pregunta visible:
-    Ctrl + Shift + Space
+    Ctrl + Alt + F10
+  Si ya hay un análisis en curso, se guarda una solicitud pendiente.
 
 - Abortar de emergencia el movimiento del mouse (Failsafe):
     Mover rápidamente el cursor a la esquina superior izquierda (0, 0)
