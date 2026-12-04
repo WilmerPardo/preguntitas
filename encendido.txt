@@ -70,3 +70,15 @@ Edita el archivo .env y ajusta la línea GEMINI_MODEL, por ejemplo:
   GEMINI_MODEL=gemini-3.5-flash-lite
   (o GEMINI_MODEL=gemini-4-hydrogen)
 Después guarda .env y reinicia agent_client.py.
+
+
+7. INICIAR AUTOMÁTICAMENTE EN WINDOWS
+------------------------------------------------------------
+Con el entorno virtual y el archivo .env ya configurados, ejecuta una vez
+desde PowerShell en la carpeta del proyecto:
+
+  .\instalar_inicio_automatico.ps1
+
+El Programador de tareas iniciará Preguntitas en segundo plano cada vez que
+inicies sesión en Windows. Usa Ctrl + Shift + Espacio desde el escritorio.
+Puedes desactivar el inicio automático desde la tarea «Preguntitas - Agente visual».
