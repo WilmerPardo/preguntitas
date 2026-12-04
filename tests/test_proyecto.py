@@ -262,7 +262,7 @@ class TestAgentClientHelpers(unittest.TestCase):
                         )
                     )
 
-                self.assertEqual(sent_tool_names, [names[:1], names])
+                self.assertEqual(sent_tool_names, [[names[0], names[2]], names])
                 self.assertEqual(
                     session.call_tool.await_args_list,
                     [
@@ -270,6 +270,41 @@ class TestAgentClientHelpers(unittest.TestCase):
                         call("hacer_clic_en_opcion", {"x": 960, "y": 540, "razonamiento": "Opción B"}),
                     ],
                 )
+
+    def test_clear_answer_can_click_on_first_turn_with_local_mode_enabled(self) -> None:
+        tools = [
+            genai_types.Tool(function_declarations=[
+                genai_types.FunctionDeclaration(name=name)
+                for name in ("consultar_bibliografia", "buscar_en_internet", "hacer_clic_en_opcion")
+            ])
+        ]
+        capture = agent_client.ScreenCapture(b"jpeg", "image/jpeg", 1920, 1080, 0, 0, 1600, 900)
+        click = genai_types.FunctionCall(
+            name="hacer_clic_en_opcion", args={"x": 200, "y": 500, "razonamiento": "Opción B"}
+        )
+        session = SimpleNamespace(
+            call_tool=AsyncMock(return_value=SimpleNamespace(content=[], isError=False))
+        )
+
+        async def generate(**kwargs):
+            declarations = kwargs["config"].tools[0].function_declarations
+            self.assertEqual(
+                [declaration.name for declaration in declarations],
+                ["consultar_bibliografia", "hacer_clic_en_opcion"],
+            )
+            return SimpleNamespace(candidates=[], function_calls=[click])
+
+        with patch("agent_client.generate_with_retry", side_effect=generate) as mock_generate:
+            asyncio.run(
+                agent_client._run_model_conversation(
+                    session, MagicMock(), tools, "modelo", "instrucciones", capture
+                )
+            )
+
+        mock_generate.assert_awaited_once()
+        session.call_tool.assert_awaited_once_with(
+            "hacer_clic_en_opcion", {"x": 384, "y": 540, "razonamiento": "Opción B"}
+        )
 
     def test_incomplete_answer_and_invalid_coordinates_are_corrected_in_one_cycle(self) -> None:
         capture = agent_client.ScreenCapture(b"jpeg", "image/jpeg", 1920, 1080, 0, 0, 1600, 900)
@@ -360,9 +395,12 @@ class TestMcpServerTools(unittest.TestCase):
                 razonamiento="Opción B coincide con los apuntes.",
             )
 
-        mock_move.assert_called_once_with(
-            420, 640, duration=0.12, tween=mcp_server.pyautogui.easeInOutQuad, _pause=False
-        )
+        mock_move.assert_called_once()
+        self.assertEqual(mock_move.call_args.args, (420, 640))
+        movement = mock_move.call_args.kwargs
+        self.assertAlmostEqual(movement["duration"], 0.255, places=3)
+        self.assertIs(movement["tween"], mcp_server.pyautogui.easeInOutQuad)
+        self.assertFalse(movement["_pause"])
         mock_click.assert_called_once_with(x=420, y=640, button="left", _pause=False)
         self.assertIn("(420, 640)", result)
         self.assertIn("Opción B coincide con los apuntes.", stderr_buf.getvalue())

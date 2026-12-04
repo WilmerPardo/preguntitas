@@ -194,8 +194,8 @@ def hacer_clic_en_opcion(x: int, y: int, razonamiento: str) -> str:
     try:
         start_x, start_y = pyautogui.position()
         distance = math.hypot(x - start_x, y - start_y)
-        if distance > 10:
-            duration = min(0.20, max(0.12, distance / 6500))
+        if distance > 4:
+            duration = min(0.45, max(0.24, distance / 3000))
             pyautogui.moveTo(x, y, duration=duration, tween=pyautogui.easeInOutQuad, _pause=False)
         pyautogui.click(x=x, y=y, button="left", _pause=False)
     except pyautogui.FailSafeException:

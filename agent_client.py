@@ -8,12 +8,17 @@ import ctypes
 import io
 import os
 import sys
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 # Compensación obligatoria de DPI en Windows antes de inicializar librerías de captura/GUI.
 if os.name == "nt":
+    import winsound
+
     try:
         ctypes.windll.user32.SetProcessDPIAware()
     except Exception as exc:  # pragma: no cover - solo entornos sin user32
@@ -35,6 +40,13 @@ DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_FALLBACK_MODEL = "gemini-4-hydrogen"
 HOTKEY_COMBO = "<ctrl>+<shift>+<space>"
 HOTKEY_LABEL = "Ctrl + Shift + Espacio"
+HOTKEY_ID = 1
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000
+VK_SPACE = 0x20
+WM_HOTKEY = 0x0312
+PM_REMOVE = 0x0001
 MAX_IMAGE_WIDTH = 1600
 MAX_AGENT_TURNS = 8
 GEMINI_TIMEOUT = 10
@@ -75,12 +87,11 @@ def build_system_instruction(include_rag: bool = False) -> str:
     """Construye la instrucción del sistema según si se usa RAG local o solo internet."""
     if include_rag:
         research_steps = (
-            "   a) Llama primero a `consultar_bibliografia` con los conceptos clave de la "
-            "pregunta. Si los apuntes respaldan la respuesta, pasa al clic sin buscar en internet.\n"
-            "   b) Si los apuntes faltan o no bastan, resuelve directamente cálculos o deducciones "
-            "cuando el enunciado tenga todos los datos. Usa `buscar_en_internet` cuando falte "
-            "un dato externo o las fuentes discrepen. Prioriza documentación oficial, "
-            "publicaciones académicas y material de universidades."
+            "   a) Para un cálculo o deducción con todos los datos en el enunciado, o un dato "
+            "básico, estable e inequívoco, resuelve y selecciona la opción en el mismo turno.\n"
+            "   b) Para preguntas de la materia, datos especializados o dudas, llama primero a "
+            "`consultar_bibliografia`. Si los apuntes no bastan o discrepan, usa "
+            "`buscar_en_internet`. Prioriza documentación oficial y fuentes académicas."
         )
     else:
         research_steps = (
@@ -411,17 +422,19 @@ async def _run_model_conversation(
         )
     ]
 
-    local_declarations = [
+    function_declarations = [
         declaration
         for tool in gemini_tools
         for declaration in tool.function_declarations or []
-        if declaration.name == "consultar_bibliografia"
     ]
-    first_turn_tools = (
-        [types.Tool(function_declarations=local_declarations)]
-        if local_declarations
-        else gemini_tools
-    )
+    first_turn_tools = gemini_tools
+    if any(declaration.name == "consultar_bibliografia" for declaration in function_declarations):
+        first_turn_declarations = [
+            declaration
+            for declaration in function_declarations
+            if declaration.name != "buscar_en_internet"
+        ]
+        first_turn_tools = [types.Tool(function_declarations=first_turn_declarations)]
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         tools=first_turn_tools,
@@ -500,9 +513,10 @@ async def _run_model_conversation(
                     id=getattr(call, "id", None),
                 )
             )
+            if call_name == "consultar_bibliografia":
+                config.tools = gemini_tools
 
         contents.append(types.Content(role="user", parts=response_parts))
-        config.tools = gemini_tools
 
     print(f"[Aviso] Se alcanzó el límite máximo de {MAX_AGENT_TURNS} iteraciones.")
 
@@ -604,6 +618,42 @@ def load_config() -> AgentConfig:
     )
 
 
+async def _poll_windows_hotkey(on_hotkey: Callable[[], None]) -> None:
+    user32 = ctypes.windll.user32
+    message = wintypes.MSG()
+    while True:
+        if user32.PeekMessageW(ctypes.byref(message), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
+            if message.wParam == HOTKEY_ID:
+                on_hotkey()
+        await asyncio.sleep(0.02)
+
+
+@asynccontextmanager
+async def _listen_for_hotkey(on_hotkey: Callable[[], None]) -> AsyncIterator[None]:
+    if os.name == "nt":
+        user32 = ctypes.windll.user32
+        modifiers = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
+        if user32.RegisterHotKey(None, HOTKEY_ID, modifiers, VK_SPACE):
+            print(f"[Atajo] {HOTKEY_LABEL} registrado en Windows.")
+            polling = asyncio.create_task(_poll_windows_hotkey(on_hotkey))
+            try:
+                yield
+            finally:
+                polling.cancel()
+                with suppress(asyncio.CancelledError):
+                    await polling
+                user32.UnregisterHotKey(None, HOTKEY_ID)
+            return
+        print("[Aviso] Windows no pudo reservar el atajo. Se usará la escucha de teclado.")
+
+    listener = keyboard.GlobalHotKeys({HOTKEY_COMBO: on_hotkey})
+    listener.start()
+    try:
+        yield
+    finally:
+        listener.stop()
+
+
 async def run_agent_loop(force_rag: bool = False) -> None:
     """Conecta con mcp_server.py por stdio y escucha el atajo global."""
     cfg = load_config()
@@ -625,11 +675,14 @@ async def run_agent_loop(force_rag: bool = False) -> None:
             if trigger_queue.empty():
                 trigger_queue.put_nowait(None)
                 print("[Atajo] Análisis solicitado.")
+                if os.name == "nt":
+                    with suppress(RuntimeError):
+                        winsound.PlaySound("SystemDefault", winsound.SND_ALIAS | winsound.SND_ASYNC)
 
         loop.call_soon_threadsafe(_enqueue)
 
     print(f"[Inicio] Conectando al servidor MCP ({SERVER_SCRIPT.name})...")
-    async with stdio_client(server_params) as (read_stream, write_stream):
+    async with _listen_for_hotkey(on_hotkey), stdio_client(server_params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
             tools_result = await session.list_tools()
@@ -638,7 +691,7 @@ async def run_agent_loop(force_rag: bool = False) -> None:
                 decl.name for decl in (gemini_tools[0].function_declarations or [])
             ]
             mode_label = (
-                "bibliografía local primero, internet si hace falta"
+                "respuesta directa o consulta local antes de internet"
                 if include_rag
                 else "solo búsqueda en internet (bibliografía local omitida)"
             )
@@ -647,31 +700,26 @@ async def run_agent_loop(force_rag: bool = False) -> None:
             fallback_info = f" (respaldo: {cfg.fallback_model})" if cfg.fallback_model else ""
             print(f"[Inicio] Modelo Gemini activo: {cfg.model_name}{fallback_info}")
 
-            hotkey_listener = keyboard.GlobalHotKeys({HOTKEY_COMBO: on_hotkey})
-            hotkey_listener.start()
             print(f"[Listo] Escuchando atajo {HOTKEY_LABEL} (Ctrl+C para salir)...")
 
-            try:
-                while True:
-                    await trigger_queue.get()
-                    try:
-                        async with asyncio.timeout(CYCLE_TIMEOUT):
-                            await process_screen_cycle(
-                                session=session,
-                                gemini_client=gemini_client,
-                                gemini_tools=gemini_tools,
-                                model_name=cfg.model_name,
-                                system_instruction=system_instruction,
-                                fallback_model=cfg.fallback_model,
-                            )
-                    except TimeoutError:
-                        print("[Aviso] Se agotó el tiempo del análisis. El agente sigue disponible.")
-                    except Exception as exc:
-                        print(f"[Error] Fallo durante el ciclo de análisis: {exc}")
-                        if isinstance(exc, genai_errors.APIError) and exc.code == 404:
-                            print("[Sugerencia] Usa --list-models para revisar GEMINI_MODEL en .env.")
-            finally:
-                hotkey_listener.stop()
+            while True:
+                await trigger_queue.get()
+                try:
+                    async with asyncio.timeout(CYCLE_TIMEOUT):
+                        await process_screen_cycle(
+                            session=session,
+                            gemini_client=gemini_client,
+                            gemini_tools=gemini_tools,
+                            model_name=cfg.model_name,
+                            system_instruction=system_instruction,
+                            fallback_model=cfg.fallback_model,
+                        )
+                except TimeoutError:
+                    print("[Aviso] Se agotó el tiempo del análisis. El agente sigue disponible.")
+                except Exception as exc:
+                    print(f"[Error] Fallo durante el ciclo de análisis: {exc}")
+                    if isinstance(exc, genai_errors.APIError) and exc.code == 404:
+                        print("[Sugerencia] Usa --list-models para revisar GEMINI_MODEL en .env.")
 
 
 def main() -> None:
