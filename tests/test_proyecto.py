@@ -468,6 +468,7 @@ class TestMcpServerTools(unittest.TestCase):
                             "consultar_bibliografia",
                             "buscar_en_internet",
                             "hacer_clic_en_opcion",
+                            "escribir_respuesta",
                         },
                     )
 
@@ -477,7 +478,7 @@ class TestMcpServerTools(unittest.TestCase):
                     }
                     self.assertEqual(
                         web_names,
-                        {"buscar_en_internet", "hacer_clic_en_opcion"},
+                        {"buscar_en_internet", "hacer_clic_en_opcion", "escribir_respuesta"},
                     )
                     self.assertNotIn(
                         "consultar_bibliografia",
@@ -487,7 +488,7 @@ class TestMcpServerTools(unittest.TestCase):
                     gemini_tools_rag = agent_client.build_gemini_tools(
                         tools_res.tools, include_rag=True
                     )
-                    self.assertEqual(len(gemini_tools_rag[0].function_declarations), 3)
+                    self.assertEqual(len(gemini_tools_rag[0].function_declarations), 4)
                     self.assertIn(
                         "consultar_bibliografia",
                         agent_client.build_system_instruction(include_rag=True),

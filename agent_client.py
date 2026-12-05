@@ -30,25 +30,33 @@ from google.genai import errors as genai_errors  # noqa: E402
 from google.genai import types  # noqa: E402
 from mcp import ClientSession, StdioServerParameters  # noqa: E402
 from mcp.client.stdio import stdio_client  # noqa: E402
-import mss  # noqa: E402
+from domain.models import ScreenCapture
+from infrastructure.screen_capture import MSSScreenCapture  # noqa: E402
+from infrastructure.execution_log import ExecutionLog
 from PIL import Image, ImageStat  # noqa: E402
 from pynput import keyboard  # noqa: E402
+import mss  # noqa: E402
 
 PROJECT_DIR = Path(__file__).resolve().parent
 SERVER_SCRIPT = PROJECT_DIR / "mcp_server.py"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_FALLBACK_MODEL = "gemini-4-hydrogen"
 HOTKEY_COMBO = "<ctrl>+<shift>+<space>"
+HOTKEY_WRITE_COMBO = "<ctrl>+<shift>+q"
 HOTKEY_LABEL = "Ctrl + Shift + Espacio"
+HOTKEY_WRITE_LABEL = "Ctrl + Shift + Q"
 HOTKEY_ID = 1
+HOTKEY_WRITE_ID = 2
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 VK_SPACE = 0x20
+VK_Q = 0x51
 WM_HOTKEY = 0x0312
 PM_REMOVE = 0x0001
 MAX_IMAGE_WIDTH = 1600
 MAX_AGENT_TURNS = 8
+MAX_WRITTEN_CHARACTERS = 100
 GEMINI_TIMEOUT = 10
 MCP_TOOL_TIMEOUT = 8
 CYCLE_TIMEOUT = 40
@@ -66,7 +74,9 @@ Analiza cuidadosamente la captura de pantalla proporcionada y sigue estas reglas
 
 2. Si detectas una pregunta visible en pantalla:
 {research_steps}
-   c) Si es una pregunta de respuesta abierta sin opciones, empieza tu texto con «{text_prefix}».
+   c) Si es una pregunta de respuesta abierta sin opciones y hay un campo de texto visible,
+      llama a `escribir_respuesta` pasando el texto completo, las coordenadas normalizadas 0-1000
+      del campo y una breve justificación. No pongas el prefijo «{text_prefix}» dentro del campo.
       Si las opciones no se distinguen o la evidencia es insuficiente, responde exactamente: {no_option}
    d) Para seleccionar una opción confirmada, llama a `hacer_clic_en_opcion` pasando:
       - `x`: coordenada horizontal normalizada `0-1000` (`round((xmin + xmax) / 2)`, donde `0` es el borde izquierdo y `1000` el borde derecho).
@@ -107,20 +117,6 @@ def build_system_instruction(include_rag: bool = False) -> str:
     )
 
 
-@dataclass(frozen=True)
-class ScreenCapture:
-    """Captura de pantalla codificada y metadatos de resolución real del monitor."""
-
-    image_bytes: bytes
-    mime_type: str
-    screen_width: int
-    screen_height: int
-    origin_x: int
-    origin_y: int
-    sent_width: int
-    sent_height: int
-
-
 def normalized_to_screen_pixels(
     norm_x: float,
     norm_y: float,
@@ -145,36 +141,8 @@ def normalized_to_screen_pixels(
 
 
 def capture_primary_screen(max_width: int = MAX_IMAGE_WIDTH) -> ScreenCapture:
-    """Captura el monitor principal con mss y optimiza la imagen en memoria."""
-    with mss.MSS() as sct:
-        monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-        raw = sct.grab(monitor)
-
-    screen_width = int(monitor["width"])
-    screen_height = int(monitor["height"])
-    origin_x = int(monitor.get("left", 0))
-    origin_y = int(monitor.get("top", 0))
-
-    image = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-
-    if image.width > max_width:
-        ratio = max_width / image.width
-        target_size = (max_width, max(1, round(image.height * ratio)))
-        image = image.resize(target_size, Image.Resampling.LANCZOS)
-
-    buffer = io.BytesIO()
-    image.save(buffer, format="JPEG", quality=85, optimize=True)
-
-    return ScreenCapture(
-        image_bytes=buffer.getvalue(),
-        mime_type="image/jpeg",
-        screen_width=screen_width,
-        screen_height=screen_height,
-        origin_x=origin_x,
-        origin_y=origin_y,
-        sent_width=image.width,
-        sent_height=image.height,
-    )
+    """Captura el monitor principal mediante el adaptador de infraestructura."""
+    return MSSScreenCapture().capture_primary(max_width=max_width)
 
 
 def _sanitize_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -208,7 +176,7 @@ def build_gemini_tools(mcp_tools: list[Any], include_rag: bool = False) -> list[
         schema = _sanitize_json_schema(dict(tool.inputSchema or {"type": "object"}))
         description = tool.description or ""
 
-        if tool.name == "hacer_clic_en_opcion":
+        if tool.name in {"hacer_clic_en_opcion", "escribir_respuesta"}:
             props = dict(schema.get("properties") or {})
             props["x"] = {
                 "type": "integer",
@@ -224,18 +192,25 @@ def build_gemini_tools(mcp_tools: list[Any], include_rag: bool = False) -> list[
                     "(0=borde superior, 1000=borde inferior)."
                 ),
             }
-            props["tipo_objetivo"] = {
-                "type": "string",
-                "enum": ["control", "texto"],
-                "description": "Control circular o casilla visible, o texto cuando no hay control.",
-            }
             schema["properties"] = props
-            schema["required"] = [*schema.get("required", []), "tipo_objetivo"]
-            description = (
-                "Mueve el cursor y hace clic izquierdo en la opción elegida. "
-                "IMPORTANTE: pasa x e y en coordenadas normalizadas 0-1000; "
-                "el cliente convertirá a píxeles de pantalla."
-            )
+
+            if tool.name == "hacer_clic_en_opcion":
+                props["tipo_objetivo"] = {
+                    "type": "string",
+                    "enum": ["control", "texto"],
+                    "description": "Control circular o casilla visible, o texto cuando no hay control.",
+                }
+                schema["required"] = [*schema.get("required", []), "tipo_objetivo"]
+                description = (
+                    "Mueve el cursor y hace clic izquierdo en la opción elegida. "
+                    "IMPORTANTE: pasa x e y en coordenadas normalizadas 0-1000; "
+                    "el cliente convertirá a píxeles de pantalla."
+                )
+            else:
+                description = (
+                    "Hace clic en el campo de respuesta y pega el texto completo indicado. "
+                    "IMPORTANTE: pasa x e y del campo en coordenadas normalizadas 0-1000."
+                )
 
         declarations.append(
             types.FunctionDeclaration(
@@ -328,6 +303,27 @@ def _log_tool_step(name: str, args: dict[str, Any], capture: ScreenCapture) -> d
         print(f'[2] Consultando bibliografía: "{forward_args.get("consulta", "")}"')
     elif name == "buscar_en_internet":
         print(f'[2] Buscando en internet: "{forward_args.get("consulta", "")}"')
+    elif name == "escribir_respuesta":
+        texto = str(forward_args.get("texto", "")).strip()
+        if len(texto) > MAX_WRITTEN_CHARACTERS:
+            texto = texto[:MAX_WRITTEN_CHARACTERS].rstrip()
+            print(f"[Aviso] Texto limitado a {MAX_WRITTEN_CHARACTERS} caracteres.")
+        forward_args["texto"] = texto
+        norm_x = forward_args["x"]
+        norm_y = forward_args["y"]
+        pixel_x, pixel_y = normalized_to_screen_pixels(
+            norm_x=norm_x,
+            norm_y=norm_y,
+            screen_width=capture.screen_width,
+            screen_height=capture.screen_height,
+            origin_x=capture.origin_x,
+            origin_y=capture.origin_y,
+        )
+        forward_args["x"] = pixel_x
+        forward_args["y"] = pixel_y
+        razonamiento = str(forward_args.get("razonamiento", ""))
+        print(f"[3] Respuesta preparada: {str(forward_args.get('texto', ''))}")
+        print(f"[4] Escritura en {pixel_x}, {pixel_y} (normalizado: {norm_x}, {norm_y}). {razonamiento}")
     elif name == "hacer_clic_en_opcion":
         norm_x = forward_args["x"]
         norm_y = forward_args["y"]
@@ -402,8 +398,16 @@ async def _run_model_conversation(
     model_name: str,
     system_instruction: str,
     capture: ScreenCapture,
+    write_only: bool = False,
 ) -> None:
     """Ejecuta el diálogo de turnos entre Gemini y MCP para una captura ya tomada."""
+    mode_text = (
+        "Modo escritura activado: identifica el campo visible y llama únicamente a "
+        "escribir_respuesta con máximo 100 caracteres. No hagas clic en opciones."
+        if write_only
+        else "Analiza la pantalla actual y aplica las reglas de investigación y selección de la respuesta."
+    )
+
     contents: list[types.Content] = [
         types.Content(
             role="user",
@@ -412,12 +416,7 @@ async def _run_model_conversation(
                     data=capture.image_bytes,
                     mime_type=capture.mime_type,
                 ),
-                types.Part.from_text(
-                    text=(
-                        "Analiza la pantalla actual y aplica las reglas de investigación "
-                        "y selección de la respuesta."
-                    )
-                ),
+                types.Part.from_text(text=mode_text),
             ],
         )
     ]
@@ -478,14 +477,30 @@ async def _run_model_conversation(
             call_name = call.name or ""
             raw_args = dict(call.args or {})
             is_click = call_name == "hacer_clic_en_opcion"
-            if is_click and (
-                not all(
-                    type(value) in (int, float) and 0 <= value <= 1000
-                    for value in (raw_args.get("x"), raw_args.get("y"))
+            is_write = call_name == "escribir_respuesta"
+            if write_only and is_click:
+                result_text = "Modo escritura activo: no ejecutes clics ni selecciones opciones."
+                response_parts.append(
+                    types.Part.from_function_response(
+                        name=call_name,
+                        response={"result": result_text},
+                        id=getattr(call, "id", None),
+                    )
                 )
+                continue
+            has_valid_coords = all(
+                type(value) in (int, float) and 0 <= value <= 1000
+                for value in (raw_args.get("x"), raw_args.get("y"))
+            )
+            if (is_click or is_write) and (
+                not has_valid_coords
                 or not str(raw_args.get("razonamiento") or "").strip()
+                or (is_write and not str(raw_args.get("texto") or "").strip())
             ):
-                result_text = "Envía x e y del 0 al 1000 y explica brevemente la opción elegida."
+                if is_write:
+                    result_text = "Envía x e y del 0 al 1000, el texto completo y una breve explicación."
+                else:
+                    result_text = "Envía x e y del 0 al 1000 y explica brevemente la opción elegida."
             else:
                 call_args = _log_tool_step(call_name, raw_args, capture)
                 try:
@@ -495,15 +510,18 @@ async def _run_model_conversation(
                 except TimeoutError:
                     result_text = f"La herramienta {call_name} no respondió a tiempo."
                 except Exception as exc:
-                    if not is_click:
+                    if not (is_click or is_write):
                         raise
-                    result_text = f"No se pudo confirmar el estado del clic ({exc})."
+                    result_text = f"No se pudo confirmar la acción de escritorio ({exc})."
                 else:
                     if mcp_result.isError:
                         print(f"[Error MCP en {call_name}] {result_text}")
 
-                if is_click:
+                if is_click or is_write:
                     print(f"[Resultado] {result_text}")
+                    if is_write and os.name == "nt":
+                        with suppress(RuntimeError):
+                            winsound.PlaySound("SystemExclamation", winsound.SND_ALIAS | winsound.SND_ASYNC)
                     return
 
             response_parts.append(
@@ -528,6 +546,7 @@ async def process_screen_cycle(
     model_name: str,
     system_instruction: str,
     fallback_model: str | None = None,
+    write_only: bool = False,
 ) -> None:
     """Ejecuta un ciclo completo: captura -> razonamiento Gemini -> tools MCP -> clic."""
     capture = await asyncio.to_thread(capture_primary_screen)
@@ -535,6 +554,8 @@ async def process_screen_cycle(
         f"[1] Captura tomada ({capture.screen_width}x{capture.screen_height}, "
         f"enviada como {capture.sent_width}x{capture.sent_height})"
     )
+
+    ExecutionLog(PROJECT_DIR).save_capture(capture.image_bytes)
 
     try:
         await _run_model_conversation(
@@ -544,6 +565,7 @@ async def process_screen_cycle(
             model_name=model_name,
             system_instruction=system_instruction,
             capture=capture,
+            write_only=write_only,
         )
     except Exception as exc:
         if (
@@ -562,6 +584,7 @@ async def process_screen_cycle(
                 model_name=fallback_model,
                 system_instruction=system_instruction,
                 capture=capture,
+                write_only=write_only,
             )
             return
         raise
@@ -618,23 +641,26 @@ def load_config() -> AgentConfig:
     )
 
 
-async def _poll_windows_hotkey(on_hotkey: Callable[[], None]) -> None:
+async def _poll_windows_hotkey(on_hotkey: Callable[[str], None]) -> None:
     user32 = ctypes.windll.user32
     message = wintypes.MSG()
     while True:
         if user32.PeekMessageW(ctypes.byref(message), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
-            if message.wParam == HOTKEY_ID:
-                on_hotkey()
+            if message.wParam in {HOTKEY_ID, HOTKEY_WRITE_ID}:
+                mode = "write" if message.wParam == HOTKEY_WRITE_ID else "select"
+                on_hotkey(mode)
         await asyncio.sleep(0.02)
 
 
 @asynccontextmanager
-async def _listen_for_hotkey(on_hotkey: Callable[[], None]) -> AsyncIterator[None]:
+async def _listen_for_hotkey(on_hotkey: Callable[[str], None]) -> AsyncIterator[None]:
     if os.name == "nt":
         user32 = ctypes.windll.user32
         modifiers = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
-        if user32.RegisterHotKey(None, HOTKEY_ID, modifiers, VK_SPACE):
-            print(f"[Atajo] {HOTKEY_LABEL} registrado en Windows.")
+        registered_select = user32.RegisterHotKey(None, HOTKEY_ID, modifiers, VK_SPACE)
+        registered_write = user32.RegisterHotKey(None, HOTKEY_WRITE_ID, modifiers, VK_Q)
+        if registered_select and registered_write:
+            print(f"[Atajos] {HOTKEY_LABEL} = seleccionar | {HOTKEY_WRITE_LABEL} = escribir.")
             polling = asyncio.create_task(_poll_windows_hotkey(on_hotkey))
             try:
                 yield
@@ -643,10 +669,18 @@ async def _listen_for_hotkey(on_hotkey: Callable[[], None]) -> AsyncIterator[Non
                 with suppress(asyncio.CancelledError):
                     await polling
                 user32.UnregisterHotKey(None, HOTKEY_ID)
+                user32.UnregisterHotKey(None, HOTKEY_WRITE_ID)
             return
-        print("[Aviso] Windows no pudo reservar el atajo. Se usará la escucha de teclado.")
+        if registered_select:
+            user32.UnregisterHotKey(None, HOTKEY_ID)
+        if registered_write:
+            user32.UnregisterHotKey(None, HOTKEY_WRITE_ID)
+        print("[Aviso] Windows no pudo reservar los atajos. Se usará la escucha de teclado.")
 
-    listener = keyboard.GlobalHotKeys({HOTKEY_COMBO: on_hotkey})
+    listener = keyboard.GlobalHotKeys({
+        HOTKEY_COMBO: lambda: on_hotkey("select"),
+        HOTKEY_WRITE_COMBO: lambda: on_hotkey("write"),
+    })
     listener.start()
     try:
         yield
@@ -668,13 +702,14 @@ async def run_agent_loop(force_rag: bool = False) -> None:
     )
 
     loop = asyncio.get_running_loop()
-    trigger_queue: asyncio.Queue[None] = asyncio.Queue(maxsize=1)
+    trigger_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
 
-    def on_hotkey() -> None:
+    def on_hotkey(mode: str) -> None:
         def _enqueue() -> None:
             if trigger_queue.empty():
-                trigger_queue.put_nowait(None)
-                print("[Atajo] Análisis solicitado.")
+                trigger_queue.put_nowait(mode)
+                label = "escritura" if mode == "write" else "selección"
+                print(f"[Atajo] Análisis solicitado ({label}).")
                 if os.name == "nt":
                     with suppress(RuntimeError):
                         winsound.PlaySound("SystemDefault", winsound.SND_ALIAS | winsound.SND_ASYNC)
@@ -700,10 +735,13 @@ async def run_agent_loop(force_rag: bool = False) -> None:
             fallback_info = f" (respaldo: {cfg.fallback_model})" if cfg.fallback_model else ""
             print(f"[Inicio] Modelo Gemini activo: {cfg.model_name}{fallback_info}")
 
-            print(f"[Listo] Escuchando atajo {HOTKEY_LABEL} (Ctrl+C para salir)...")
+            print(
+                f"[Listo] {HOTKEY_LABEL} selecciona opciones | "
+                f"{HOTKEY_WRITE_LABEL} escribe respuestas (máximo {MAX_WRITTEN_CHARACTERS} caracteres)."
+            )
 
             while True:
-                await trigger_queue.get()
+                mode = await trigger_queue.get()
                 try:
                     async with asyncio.timeout(CYCLE_TIMEOUT):
                         await process_screen_cycle(
@@ -713,6 +751,7 @@ async def run_agent_loop(force_rag: bool = False) -> None:
                             model_name=cfg.model_name,
                             system_instruction=system_instruction,
                             fallback_model=cfg.fallback_model,
+                            write_only=(mode == "write"),
                         )
                 except TimeoutError:
                     print("[Aviso] Se agotó el tiempo del análisis. El agente sigue disponible.")

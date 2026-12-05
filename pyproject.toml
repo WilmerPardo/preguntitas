@@ -1,7 +1,7 @@
 [project]
 name = "proyecto-mcp-escritorio"
 version = "0.1.0"
-description = "Agente visual de escritorio con servidor MCP, RAG local con ChromaDB, búsqueda web y control de mouse."
+description = "Agente visual Windows con arquitectura hexagonal, MCP Tools/Resources/Prompts, RAG local y Gemini."
 requires-python = ">=3.11"
 dependencies = [
     "mcp[cli]>=1.25.0,<2",
@@ -14,4 +14,5 @@ dependencies = [
     "pymupdf>=1.24.0",
     "google-genai>=1.0.0",
     "python-dotenv>=1.0.0",
+    "pyperclip>=1.9.0",
 ]

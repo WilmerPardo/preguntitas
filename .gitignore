@@ -30,3 +30,6 @@ Thumbs.db
 
 # Local vector store/cache
 chroma_db/
+
+# Runtime agent state
+.agent-state/
