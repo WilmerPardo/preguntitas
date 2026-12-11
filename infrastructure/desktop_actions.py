@@ -12,7 +12,9 @@ from domain.models import ClickRequest, WriteRequest
 
 
 class PyAutoGUIDesktopActions:
-    def __init__(self) -> None:
+    def __init__(self, max_text_length: int = 100, *, smooth_cursor: bool = True) -> None:
+        self.max_text_length = max_text_length
+        self.smooth_cursor = smooth_cursor
         if hasattr(ctypes, "windll"):
             try:
                 ctypes.windll.user32.SetProcessDPIAware()
@@ -22,6 +24,8 @@ class PyAutoGUIDesktopActions:
         pyautogui.MINIMUM_SLEEP = 0.012
 
     def _move_smoothly(self, x: int, y: int) -> None:
+        if not self.smooth_cursor:
+            return
         start_x, start_y = pyautogui.position()
         distance = math.hypot(x - start_x, y - start_y)
         if distance > 4:
@@ -61,7 +65,7 @@ class PyAutoGUIDesktopActions:
         return f"Clic izquierdo ejecutado en ({x}, {y}). Razonamiento: {request.reasoning}"
 
     def write(self, request: WriteRequest) -> str:
-        text = request.text.strip()[:100].rstrip()
+        text = request.text.strip()[:self.max_text_length].rstrip()
         if not text:
             return "No se proporcionó texto para escribir."
 

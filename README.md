@@ -2,6 +2,41 @@
 
 Agente local para Windows que observa la pantalla, identifica una pregunta visible y puede investigar, seleccionar una opción o escribir una respuesta.
 
+## EvaDestroyer para Windows
+
+### Instalar y activar
+
+1. Envía `dist/EvaDestroyer-WhatsApp.zip` por WhatsApp. El cliente extrae el ZIP y abre `EvaDestroyer-Instalador.exe` en Windows de 64 bits.
+2. En tu PC, abre `Crear-codigo-EvaDestroyer.cmd`, elige **1. Copiar código inicial** y envíale el código. Usa ese mismo código para las primeras activaciones.
+3. El cliente pega el código, introduce su token de la API de Gemini u OpenAI y pulsa **Activar**. La app queda en la bandeja junto al reloj y vuelve a iniciar en segundo plano al entrar a Windows.
+
+El código inicial habilita una vez las 55 consultas de una instalación. Cualquier persona que reciba ese código puede usarlo en una instalación nueva.
+
+Windows cifra el token en el perfil del cliente. El panel oculta el código y el token mientras se ingresan. La app conserva el saldo y la información de la instalación. La consulta va al proveedor de IA con el token de ese cliente y requiere internet. Una persona que controla la misma cuenta de Windows puede recuperar el token, por lo que conviene usar una clave distinta por cliente.
+
+### Cobrar y recargar
+
+La activación cuesta **USD 10 e incluye 55 consultas**. Cada recarga de **USD 10 suma 50 consultas** al saldo disponible, incluso si aún quedan consultas.
+
+1. El cliente abre **Recargar +50**, pulsa **Copiar ID** y te envía el ID con su comprobante.
+2. En `Crear-codigo-EvaDestroyer.cmd`, elige **2. Generar código de recarga** y pega el ID. Envía al cliente el código que queda en el portapapeles.
+3. El cliente pega el código y pulsa **Aplicar código**. El panel muestra **Recarga exitosa** y actualiza el saldo. El ID cambia para la siguiente recarga.
+
+En **Configurar atajos** el cliente puede elegir la última tecla de cada combinación y pulsar **Guardar atajos**. Por ejemplo, puede cambiar **Ctrl + Shift + X** a **Ctrl + Shift + A**. El panel muestra las combinaciones activas y conserva las preferencias al reiniciar.
+
+Los atajos predeterminados son **Ctrl + Shift + X** para opción múltiple y **Ctrl + Shift + C** para respuesta escrita. Si un atajo guardado está ocupado al abrir la app, el panel puede mostrar **Ctrl + Shift + F9** o **Ctrl + Shift + F10**, respectivamente, si están libres. El saldo cambia a tonos rojos animados cuando quedan 20 consultas o menos. El menú de la bandeja permite abrir el panel o salir del programa.
+
+### Volver a compilar
+
+Instala las dependencias en el entorno del proyecto y ejecuta el empaquetador.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-premium.txt mss pyautogui pyperclip pyinstaller
+.\crear_instalador.ps1
+```
+
+Si NSIS está instalado en otro directorio, indica la ruta a `makensis.exe` con `-NsisCompilerPath`. El compilador genera `dist/EvaDestroyer-Instalador.exe` y `dist/EvaDestroyer-WhatsApp.zip`. El generador usa la clave de firma guardada en el perfil de Windows que compiló el instalador. Conserva el acceso a esa cuenta para seguir emitiendo códigos compatibles con el mismo archivo.
+
 ## Características
 
 - Captura el monitor principal al pulsar `Ctrl + Shift + Espacio` para seleccionar una opción.
