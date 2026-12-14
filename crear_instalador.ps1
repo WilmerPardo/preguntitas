@@ -26,9 +26,11 @@ $entry = Join-Path $PSScriptRoot 'preguntitas.pyw'
 $icon = Join-Path $PSScriptRoot 'assets\EvaDestroyer.ico'
 $name = 'EvaDestroyer'
 
-& $python -m PyInstaller --onefile --windowed --noconfirm --exclude-module numpy --hidden-import pystray._win32 `
+& $python -c "import comtypes.client; comtypes.client.GetModule('UIAutomationCore.dll')"
+if ($LASTEXITCODE -ne 0) { throw 'No se pudo preparar la lectura de controles de Windows.' }
+& $python -m PyInstaller --onedir --contents-directory EvaDestroyer-runtime --windowed --noconfirm --exclude-module numpy --hidden-import pystray._win32 `
     --name $name --icon $icon --distpath $dist --workpath $build `
-    --specpath $build --paths $PSScriptRoot --collect-submodules winrt --collect-binaries uiautomation `
+    --specpath $build --paths $PSScriptRoot --collect-submodules winrt --hidden-import comtypes.gen.UIAutomationClient `
     --add-data "${configuration}:." --add-data "${icon}:assets" $entry
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

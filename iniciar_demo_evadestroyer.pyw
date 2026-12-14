@@ -7,7 +7,7 @@ from tkinter import messagebox
 
 
 if __name__ == "__main__":
-    app = Path(__file__).resolve().parent / "dist" / "EvaDestroyer.exe"
+    app = Path(__file__).resolve().parent / "dist" / "EvaDestroyer" / "EvaDestroyer.exe"
     try:
         subprocess.Popen([app, *sys.argv[1:]])
     except OSError:

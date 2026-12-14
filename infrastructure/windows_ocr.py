@@ -22,6 +22,19 @@ def normalized_words(text: str) -> list[str]:
     return re.findall(r"\w+", plain)
 
 
+def matching_option(answer: str, labels: list[str]) -> int | None:
+    """Usa una coincidencia inequívoca dentro de la pregunta actual."""
+    for strip_prefix in (False, True):
+        def clean(text: str) -> list[str]:
+            return normalized_words(OPTION_PREFIX.sub("", text) if strip_prefix else text)
+
+        expected = clean(answer)
+        matches = [index for index, label in enumerate(labels) if expected and clean(label) == expected]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
 def locate_answer(capture: ScreenCapture, answer: str, x: int, y: int) -> tuple[int, int]:
     expected = normalized_words(answer)
     if not expected:
@@ -54,7 +67,7 @@ def locate_answer(capture: ScreenCapture, answer: str, x: int, y: int) -> tuple[
             center_y = round((first.y + first.height / 2) * 1000 / capture.sent_height)
             # Keep the model's control position when it's immediately beside this label.
             click_x = x if label_left - 60 <= x <= label_center else label_center
-            candidates.append((not exact, abs(center_y - y), click_x, center_y))
+            candidates.append((abs(center_y - y), not exact, click_x, center_y))
         if not candidates:
             return x, y
         _, _, click_x, click_y = min(candidates)

@@ -2,9 +2,6 @@ Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 
-!ifndef AppBinary
-    !define AppBinary "EvaDestroyer.exe"
-!endif
 !ifndef SetupName
     !define SetupName "EvaDestroyer-Instalador"
 !endif
@@ -30,7 +27,8 @@ SetCompressor zlib
 !define MUI_FINISHPAGE_RUN "$INSTDIR\EvaDestroyer.exe"
 !define MUI_ICON "${__FILEDIR__}\assets\EvaDestroyer.ico"
 !define MUI_UNICON "${__FILEDIR__}\assets\EvaDestroyer.ico"
-!define MUI_FINISHPAGE_RUN_TEXT "Abrir EvaDestroyer para activar"
+!define MUI_FINISHPAGE_RUN_TEXT "Iniciar EvaDestroyer"
+!define MUI_FINISHPAGE_RUN_PARAMETERS "--background"
 !define MUI_FINISHPAGE_TEXT "EvaDestroyer se iniciará en la bandeja al entrar a Windows. Puedes abrir el panel o salir desde su icono junto al reloj."
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -63,12 +61,16 @@ Section "${AppTitle}"
     SetShellVarContext current
     !insertmacro StopRunning
     SetOutPath "$INSTDIR"
-    File /oname=EvaDestroyer.exe "${__FILEDIR__}\dist\${AppBinary}"
+    !ifdef AppBinary
+        File /oname=EvaDestroyer.exe "${__FILEDIR__}\dist\${AppBinary}"
+    !else
+        File /r "${__FILEDIR__}\dist\EvaDestroyer\*"
+    !endif
     WriteUninstaller "$INSTDIR\Desinstalar.exe"
     CreateShortcut "$SMPROGRAMS\${AppTitle}.lnk" "$INSTDIR\EvaDestroyer.exe"
     CreateShortcut "$SMSTARTUP\${AppTitle}.lnk" "$INSTDIR\EvaDestroyer.exe" "--background"
     WriteRegStr HKCU "${UninstallKey}" "DisplayName" "${AppTitle}"
-    WriteRegStr HKCU "${UninstallKey}" "DisplayVersion" "1.3.2"
+    WriteRegStr HKCU "${UninstallKey}" "DisplayVersion" "1.3.3"
     WriteRegStr HKCU "${UninstallKey}" "DisplayIcon" "$INSTDIR\EvaDestroyer.exe"
     WriteRegStr HKCU "${UninstallKey}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${UninstallKey}" "UninstallString" '"$INSTDIR\Desinstalar.exe"'
@@ -82,6 +84,9 @@ Section "Uninstall"
     Delete "$SMSTARTUP\${AppTitle}.lnk"
     Delete "$SMPROGRAMS\${AppTitle}.lnk"
     Delete "$INSTDIR\EvaDestroyer.exe"
+    !ifndef AppBinary
+        RMDir /r "$INSTDIR\EvaDestroyer-runtime"
+    !endif
     Delete "$INSTDIR\Desinstalar.exe"
     RMDir "$INSTDIR"
     DeleteRegKey HKCU "${UninstallKey}"

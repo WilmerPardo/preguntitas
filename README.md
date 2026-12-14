@@ -26,6 +26,14 @@ En **Configurar atajos** el cliente puede elegir la última tecla de cada combin
 
 Los atajos predeterminados son **Ctrl + Shift + X** para opción múltiple y **Ctrl + Shift + C** para respuesta escrita. Si un atajo guardado está ocupado al abrir la app, el panel puede mostrar **Ctrl + Shift + F9** o **Ctrl + Shift + F10**, respectivamente, si están libres. El saldo cambia a tonos rojos animados cuando quedan 20 consultas o menos. El menú de la bandeja permite abrir el panel o salir del programa.
 
+### Inicio y orden de respuesta
+
+Al iniciar sesión en Windows, EvaDestroyer registra los atajos de la instalación activada mientras prepara el cliente de IA en segundo plano. Puedes usar el primer atajo sin abrir el panel. La primera consulta espera a que termine la carga si hace falta.
+
+Cada pulsación responde **una pregunta visible del tipo elegido**. Si hay tres preguntas pendientes, pulsa el atajo una vez por pregunta y espera a que aparezca cada respuesta. La aplicación revisa la ventana de arriba abajo y omite los campos llenos y las preguntas con una opción marcada.
+
+Si Windows permite identificar los controles, la aplicación aísla la primera pregunta pendiente. Si la página no expone los controles o tarda en responder, la IA recibe la captura de la ventana y debe identificar el orden visual. En ese caso, revisa el resultado antes de continuar.
+
 ### Volver a compilar
 
 Instala las dependencias en el entorno del proyecto y ejecuta el empaquetador.
@@ -36,6 +44,8 @@ Instala las dependencias en el entorno del proyecto y ejecuta el empaquetador.
 ```
 
 Si NSIS está instalado en otro directorio, indica la ruta a `makensis.exe` con `-NsisCompilerPath`. El compilador genera `dist/EvaDestroyer-Instalador.exe` y `dist/EvaDestroyer-WhatsApp.zip`. El generador usa la clave de firma guardada en el perfil de Windows que compiló el instalador. Conserva el acceso a esa cuenta para seguir emitiendo códigos compatibles con el mismo archivo.
+
+Para probar la compilación local, abre `Iniciar-demo-EvaDestroyer.cmd`. El ejecutable de `dist/EvaDestroyer/` necesita la carpeta contigua `EvaDestroyer-runtime`. El instalador incluye ambos y los extrae una sola vez.
 
 ## Características
 

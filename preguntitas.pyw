@@ -10,6 +10,7 @@ import os
 import tkinter as tk
 import webbrowser
 from base64 import b64decode
+from concurrent.futures import Future
 from ctypes import wintypes
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -35,8 +36,8 @@ from infrastructure.desktop_actions import PyAutoGUIDesktopActions
 from infrastructure.screen_capture import MSSScreenCapture
 from infrastructure.windows_clipboard import clear_matching_credentials
 from infrastructure.windows_local_license import LocalLicense, WindowsLocalLicense
-from infrastructure.windows_ocr import locate_answer
-from infrastructure.windows_quiz import locate_written_question
+from infrastructure.windows_ocr import locate_answer, matching_option
+from infrastructure.windows_quiz import Question, locate_question
 from local_license import ACTIVATION_USES, RECHARGE_USES, verify_code
 from premium_protocol import APP_NAME, MAX_ANSWER_LENGTH, Analysis, Mode
 
@@ -47,6 +48,9 @@ SHORTCUTS: dict[Mode, tuple[str, str, str]] = {
 }
 SHORTCUT_KEYS = {key: ord(key) for key in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"}
 SHORTCUT_KEYS.update({f"F{number}": 0x6F + number for number in range(1, 12)})
+WM_HOTKEY = 0x0312
+DISPATCH_INTERVAL_MS = 20
+PIXEL_DIFFERENCE = [0 if value <= 16 else 255 for value in range(256)] * 3
 
 SURFACE = "#101010"
 CONTROL = "#202020"
@@ -152,6 +156,20 @@ def load_shortcuts(path: Path) -> dict[Mode, str]:
     return defaults
 
 
+def prepare_provider(token: str) -> Future[GeminiAnalysis | OpenAIAnalysis]:
+    """El primer atajo puede capturar la pregunta mientras se carga el cliente de IA."""
+    pending = Future()
+
+    def prepare() -> None:
+        try:
+            pending.set_result(analysis_for_token(token))
+        except Exception as exc:
+            pending.set_exception(exc)
+
+    Thread(target=prepare, daemon=True).start()
+    return pending
+
+
 def register_shortcuts(
     user32, previous: dict[Mode, str], preferred: dict[Mode, str], required: set[Mode], path: Path | None,
 ) -> dict[Mode, str]:
@@ -193,7 +211,7 @@ def register_shortcuts(
 
 
 def listen_for_hotkeys(
-    events: SimpleQueue, stop: Event, updates: SimpleQueue, preferred: dict[Mode, str], path: Path,
+    events: SimpleQueue, stop: Event, updates: SimpleQueue, wake, preferred: dict[Mode, str], path: Path,
 ) -> None:
     user32 = ctypes.windll.user32
     message = wintypes.MSG()
@@ -201,11 +219,11 @@ def listen_for_hotkeys(
     modes_by_id = {}
     try:
         while not stop.is_set():
-            try:
-                requested = updates.get(timeout=0.025)
-            except Empty:
-                pass
-            else:
+            while not updates.empty():
+                requested = updates.get_nowait()
+                if requested != "resume":
+                    while user32.PeekMessageW(ctypes.byref(message), None, WM_HOTKEY, WM_HOTKEY, 1):
+                        pass  # Descarta pulsaciones de la configuración anterior.
                 if requested == "suspend":
                     for key in registered.values():
                         user32.UnregisterHotKey(None, SHORTCUT_KEYS[key])
@@ -225,13 +243,12 @@ def listen_for_hotkeys(
                     events.put(("error", "Windows no pudo guardar los atajos. Vuelve a intentarlo."))
                 else:
                     modes_by_id = {SHORTCUT_KEYS[key]: mode for mode, key in registered.items()}
-                    while user32.PeekMessageW(ctypes.byref(message), None, 0x0312, 0x0312, 1):
-                        pass  # Descarta pulsaciones pendientes de la configuración anterior.
                     events.put(("shortcuts" if requested == "resume" else "shortcuts_saved", (preferred, registered)))
-            while user32.PeekMessageW(ctypes.byref(message), None, 0x0312, 0x0312, 1):
+            while user32.PeekMessageW(ctypes.byref(message), None, WM_HOTKEY, WM_HOTKEY, 1):
                 mode = modes_by_id.get(message.wParam)
                 if mode is not None:
                     events.put(("hotkey", mode))
+            win32event.MsgWaitForMultipleObjects((wake,), False, win32event.INFINITE, win32event.QS_HOTKEY)
     finally:
         for key in registered.values():
             user32.UnregisterHotKey(None, SHORTCUT_KEYS[key])
@@ -243,32 +260,76 @@ def target_pixel(capture: ScreenCapture, x: int, y: int) -> Point:
     return Point(capture.origin_x + dx, capture.origin_y + dy)
 
 
-def target_unchanged(before: ScreenCapture, after: ScreenCapture, x: int, y: int) -> bool:
+def analyze_question(
+    provider: GeminiAnalysis | OpenAIAnalysis, capture: ScreenCapture, mode: Mode, question: Question | None,
+) -> Analysis:
+    if mode == "write" and question and question.text:
+        x, y = question.targets[0].center(capture)
+        return Analysis(
+            action="write", answer=provider.write_text(question.text)[:MAX_ANSWER_LENGTH].strip(),
+            explanation="", x=x, y=y,
+        )
+
+    view = question.crop(capture) if question else capture
+    result = provider(view.image_bytes, mode)
+    if result.action == "none":
+        return result
+    if result.action != mode:
+        raise ValueError("Acción inesperada.")
+
+    if mode == "write":
+        if not question:
+            return result
+        x, y = question.targets[0].center(capture)
+    else:
+        match = matching_option(result.answer, [c.name for c in question.targets]) if question else None
+        if match is not None:
+            x, y = question.targets[match].center(capture)
+        else:
+            x, y = locate_answer(view, result.answer, result.x, result.y)
+            if question:
+                y = round((question.top * 1000 + y * view.screen_height) / capture.screen_height)
+    return result.model_copy(update={"x": x, "y": y})
+
+
+def target_unchanged(before: ScreenCapture, after: ScreenCapture, x: int, y: int, mode: Mode) -> bool:
     if (before.sent_width, before.sent_height) != (after.sent_width, after.sent_height):
         return False
     px = min(before.sent_width - 1, round(before.sent_width * x / 1000))
     py = min(before.sent_height - 1, round(before.sent_height * y / 1000))
     area = (max(px - 20, 0), max(py - 12, 0), min(px + 21, before.sent_width), min(py + 13, before.sent_height))
     with Image.open(io.BytesIO(before.image_bytes)) as a, Image.open(io.BytesIO(after.image_bytes)) as b:
-        return ImageChops.difference(a.crop(area), b.crop(area)).getbbox() is None
+        changes = ImageChops.difference(a.crop(area), b.crop(area)).point(PIXEL_DIFFERENCE).getbbox()
+    # El cursor de texto intermitente puede cambiar solo una franja vertical del campo.
+    return changes is None or (mode == "write" and changes[2] - changes[0] <= 3 and changes[3] - changes[1] >= 8)
 
 
 class EvaDestroyer:
-    def __init__(self, root: tk.Tk, verifier: Ed25519PublicKey, show_event, exit_event) -> None:
+    def __init__(self, root: tk.Tk, verifier: Ed25519PublicKey, show_event, exit_event, *, background=False) -> None:
         self.root = root
         self.verifier = verifier
         self.show_event = show_event
         self.exit_event = exit_event
         self.vault = WindowsLocalLicense()
         self.license = self.vault.load()
-        self.provider = analysis_for_token(self.license.token) if self.license.token else None
+        self.provider = prepare_provider(self.license.token) if self.license.token else None
         self.events = SimpleQueue()
         self.stop = Event()
         self.hotkeys_enabled = False
         self.hotkey_updates = SimpleQueue()
+        self.hotkey_wake = win32event.CreateEvent(None, False, False, None)
         self.shortcuts_path = self.vault.path.with_name("atajos.json")
         self.preferred_shortcuts = load_shortcuts(self.shortcuts_path)
         self.active_shortcuts: dict[Mode, str] | None = None
+        self.set_hotkeys_enabled(self.provider is not None)
+        Thread(
+            target=listen_for_hotkeys,
+            args=(
+                self.events, self.stop, self.hotkey_updates, self.hotkey_wake,
+                self.preferred_shortcuts, self.shortcuts_path,
+            ),
+            daemon=True,
+        ).start()
         self.busy = False
         self.capture = MSSScreenCapture()
         self.actions = PyAutoGUIDesktopActions(max_text_length=MAX_ANSWER_LENGTH, smooth_cursor=False)
@@ -278,7 +339,7 @@ class EvaDestroyer:
         scale = min(1, (root.winfo_screenwidth() - 48) / width, (root.winfo_screenheight() - 90) / height)
         root.geometry(f"{round(width * scale)}x{round(height * scale)}")
         root.minsize(540, 375)
-        root.protocol("WM_DELETE_WINDOW", root.withdraw)
+        root.protocol("WM_DELETE_WINDOW", self.hide)
         apply_dark_theme(root)
         icon_path = Path(__file__).with_name("assets") / "EvaDestroyer.ico"
         root.iconbitmap(default=str(icon_path))
@@ -309,24 +370,26 @@ class EvaDestroyer:
         )
         if self.provider is None:
             self.show_activation()
-        else:
+        elif not background:
             self.show_status()
+        else:
+            self.clear()
         Thread(target=self.tray.run, daemon=True).start()
-        Thread(
-            target=listen_for_hotkeys,
-            args=(self.events, self.stop, self.hotkey_updates, self.preferred_shortcuts, self.shortcuts_path),
-            daemon=True,
-        ).start()
-        self.dispatch_timer = root.after(40, self.dispatch)
+        self.dispatch_timer = root.after(DISPATCH_INTERVAL_MS, self.dispatch)
 
     def close(self) -> None:
         self.stop.set()
+        win32event.SetEvent(self.hotkey_wake)
         self.tray.stop()
         self.root.after_cancel(self.dispatch_timer)
         self.root.destroy()
 
     def show(self) -> None:
+        if not self.route:
+            self.show_status()
         self.root.deiconify()
+        if self.route in ("settings", "recharge"):
+            self.set_hotkeys_enabled(False)
         self.root.lift()
         self.root.focus_force()
         self.root.update_idletasks()
@@ -336,6 +399,20 @@ class EvaDestroyer:
         ):  # Tema oscuro, esquinas redondas, borde, barra de título y texto.
             data = wintypes.DWORD(value)
             ctypes.windll.dwmapi.DwmSetWindowAttribute(frame, attribute, ctypes.byref(data), ctypes.sizeof(data))
+
+    def hide(self) -> None:
+        self.root.withdraw()
+        if self.provider is not None:
+            self.set_hotkeys_enabled(True)
+
+    def update_hotkeys(self, request: str | dict[Mode, str]) -> None:
+        self.hotkey_updates.put(request)
+        win32event.SetEvent(self.hotkey_wake)
+
+    def set_hotkeys_enabled(self, enabled: bool) -> None:
+        if enabled != self.hotkeys_enabled:
+            self.hotkeys_enabled = enabled
+            self.update_hotkeys("resume" if enabled else "suspend")
 
     def layout_pages(self, _event=None) -> None:
         width, height = self.content.winfo_width(), self.content.winfo_height()
@@ -397,6 +474,13 @@ class EvaDestroyer:
         if self.dashboard is not None:
             self.dashboard.set_feedback(message, ttk.Style(self.root).lookup(style, "foreground"))
 
+    def report_hotkey_issue(self, message: str, style: str = "Error.TLabel") -> None:
+        self.feedback(message, style)
+        if self.root.state() == "withdrawn" and self.tray.visible:
+            # Windows limita el cuerpo de la notificación a 255 unidades UTF-16.
+            preview = message.encode("utf-16-le")[:500].decode("utf-16-le", errors="ignore")
+            self.tray.notify(preview)
+
     def copy_request(self) -> None:
         self.root.clipboard_clear()
         self.root.clipboard_append(self.license.request)
@@ -427,7 +511,7 @@ class EvaDestroyer:
         self.feedback_label.pack(anchor="w", pady=(12, 0))
 
     def show_activation(self) -> None:
-        self.hotkeys_enabled = False
+        self.set_hotkeys_enabled(False)
         self.show_form("activation")
         self.heading("Activa tu licencia")
         ttk.Label(self.form, text=f"Incluye {ACTIVATION_USES} consultas.", style="Status.TLabel").pack(
@@ -441,8 +525,7 @@ class EvaDestroyer:
     def show_recharge(self) -> None:
         if self.busy or self.route == "recharge":
             return
-        self.hotkeys_enabled = False
-        self.hotkey_updates.put("suspend")
+        self.set_hotkeys_enabled(False)
         self.show_form("recharge")
         self.heading("Recarga consultas")
         ttk.Label(
@@ -465,8 +548,7 @@ class EvaDestroyer:
     def show_settings(self) -> None:
         if self.busy or self.route == "settings":
             return
-        self.hotkeys_enabled = False
-        self.hotkey_updates.put("suspend")
+        self.set_hotkeys_enabled(False)
         self.show_form("settings")
         self.heading("Configura tus atajos")
         ttk.Label(self.form, text="Elige la última tecla de cada atajo.", style="Status.TLabel").pack(
@@ -494,7 +576,7 @@ class EvaDestroyer:
             return
         self.busy = True
         self.submit_button.configure(state="disabled")
-        self.hotkey_updates.put(requested)
+        self.update_hotkeys(requested)
 
     def apply_credentials(self) -> None:
         if self.busy or self.submit_button is None:
@@ -511,7 +593,7 @@ class EvaDestroyer:
                 added = verify_code(code, self.verifier, state.device, state.sequence + 1)
                 state = replace(state, sequence=state.sequence + 1, remaining=state.remaining + added)
             if self.token is not None:
-                provider = analysis_for_token(token)
+                provider = prepare_provider(token)
                 state = replace(state, token=token)
         except ValueError as exc:
             self.feedback(str(exc), "Error.TLabel")
@@ -522,16 +604,17 @@ class EvaDestroyer:
             self.token.delete(0, "end")
         self.feedback("Guardando…")
 
-        def register() -> tuple[LocalLicense, GeminiAnalysis | OpenAIAnalysis]:
+        def register() -> tuple[LocalLicense, Future]:
             if token:
+                client = provider.result()
                 try:
-                    provider.verify_token()
+                    client.verify_token()
                 except Exception as exc:
-                    raise ValueError(provider_error_message(provider.name, exc)) from exc
+                    raise ValueError(provider_error_message(client.name, exc)) from exc
             self.vault.save(state)
             return state, provider
 
-        def finished(result: tuple[LocalLicense, GeminiAnalysis | OpenAIAnalysis]) -> None:
+        def finished(result: tuple[LocalLicense, Future]) -> None:
             self.license, self.provider = result
             self.show_status()
             if first_activation:
@@ -543,7 +626,7 @@ class EvaDestroyer:
         self.run(register, finished)
 
     def show_status(self) -> None:
-        if self.busy:
+        if self.busy and self.route:
             return
         if self.route == "home":
             self.rail.select("home")
@@ -554,8 +637,7 @@ class EvaDestroyer:
         )
         self.open_page(self.dashboard, "home")
         self.dashboard.set_shortcuts(self.active_shortcuts)
-        self.hotkeys_enabled = True
-        self.hotkey_updates.put("resume")
+        self.set_hotkeys_enabled(True)
 
     def show_active_shortcuts(self) -> None:
         self.show_status()
@@ -606,50 +688,42 @@ class EvaDestroyer:
                     callback(result)
                 elif event == "error":
                     self.busy = False
-                    self.feedback(str(value), "Error.TLabel")
+                    self.tray.title = APP_NAME
+                    self.report_hotkey_issue(str(value))
                     if self.submit_button is not None:
                         self.submit_button.configure(state="normal")
-                    elif self.root.state() == "withdrawn" and self.tray.visible:
-                        self.tray.notify(str(value))
         except Empty:
             pass
-        self.dispatch_timer = self.root.after(40, self.dispatch)
+        self.dispatch_timer = self.root.after(DISPATCH_INTERVAL_MS, self.dispatch)
 
     def on_hotkey(self, mode: Mode) -> None:
         state = self.license
-        provider = self.provider
-        if self.busy or not self.hotkeys_enabled or provider is None:
+        pending = self.provider
+        if self.busy or not self.hotkeys_enabled or pending is None:
             return
         if state.remaining == 0:
-            message = f"Se agotaron tus consultas. Pide una recarga en Instagram a {SUPPORT_HANDLE}."
-            self.feedback(message, "Error.TLabel")
-            if self.root.state() == "withdrawn" and self.tray.visible:
-                self.tray.notify(message)
+            self.report_hotkey_issue(f"Se agotaron tus consultas. Pide una recarga en Instagram a {SUPPORT_HANDLE}.")
             return
         try:
             window = Window.foreground()
             if window.belongs_to_app():
                 raise ValueError("Abre primero la ventana del ejercicio.")
         except ValueError as exc:
-            self.feedback(str(exc), "Error.TLabel")
+            self.report_hotkey_issue(str(exc))
             return
         self.feedback("Analizando el ejercicio…")
+        self.tray.title = f"{APP_NAME} · Analizando el ejercicio…"
 
-        def analyze_and_apply() -> tuple[LocalLicense, str]:
+        def analyze_and_apply() -> tuple[LocalLicense, str, bool]:
+            if self.stop.is_set() or Window.foreground() != window:
+                raise ValueError("La ventana cambió. Vuelve a pulsar el atajo.")
             capture = self.capture.capture_primary(bounds=window.bounds)
-            question = locate_written_question(window.handle, capture) if mode == "write" else None
+            question = locate_question(window.handle, capture, mode)
+            provider = pending.result()
             if self.stop.is_set() or Window.foreground() != window:
                 raise ValueError("La ventana cambió. Vuelve a pulsar el atajo.")
             try:
-                if question is None:
-                    result = provider(capture.image_bytes, mode)
-                else:
-                    result = Analysis(
-                        action="write", answer=provider.write_text(question.question)[:MAX_ANSWER_LENGTH].strip(),
-                        explanation="", x=question.x, y=question.y,
-                    )
-                if result.action not in ("none", mode):
-                    raise ValueError("Acción inesperada.")
+                result = analyze_question(provider, capture, mode, question)
             except Exception as exc:
                 raise ValueError(f"{provider_error_message(provider.name, exc)} Tu saldo se conservó.") from exc
 
@@ -658,14 +732,18 @@ class EvaDestroyer:
             try:
                 outcome = self.apply_answer(window, capture, mode, result)
             except Exception as exc:
-                outcome = str(exc)
-            return updated, outcome
+                return updated, str(exc), True
+            return updated, outcome, result.action == "none"
 
-        def finished(result: tuple[LocalLicense, str]) -> None:
-            self.license, outcome = result
+        def finished(result: tuple[LocalLicense, str, bool]) -> None:
+            self.license, outcome, notify = result
+            self.tray.title = APP_NAME
             if self.dashboard is not None:
                 self.dashboard.set_balance(self.license.remaining)
-            self.feedback(outcome)
+            if notify:
+                self.report_hotkey_issue(outcome, "Status.TLabel")
+            else:
+                self.feedback(outcome)
 
         self.run(analyze_and_apply, finished)
 
@@ -678,11 +756,8 @@ class EvaDestroyer:
             raise ValueError("La ventana cambió. Vuelve a pulsar el atajo.")
 
         x, y = result.x, result.y
-        if mode == "select":
-            x, y = locate_answer(capture, result.answer, x, y)
-
         latest = self.capture.capture_primary(bounds=window.bounds)
-        if not target_unchanged(capture, latest, x, y):
+        if not target_unchanged(capture, latest, x, y, mode):
             raise ValueError("El destino cambió. Vuelve a pulsar el atajo.")
         if self.stop.is_set() or Window.foreground() != window:
             raise ValueError("La ventana cambió. Vuelve a pulsar el atajo.")
@@ -730,8 +805,8 @@ def main() -> int:
         root = tk.Tk()
         root.withdraw()
         try:
-            app = EvaDestroyer(root, license_verifier(), show_event, exit_event)
-            if not args.background:
+            app = EvaDestroyer(root, license_verifier(), show_event, exit_event, background=args.background)
+            if not args.background or app.provider is None:
                 app.show()
             root.mainloop()
         except (ValueError, OSError, KeyError) as exc:
