@@ -26,7 +26,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from PIL import Image, ImageChops
 
 from ai_analysis import GeminiAnalysis, OpenAIAnalysis, analysis_for_token, provider_error_message
-
+from application.review import abstain, review_exercise
+from domain.answers import matching_option
 from domain.models import ClickRequest, Point, ScreenCapture, WriteRequest
 from eva_dashboard import (
     BACKGROUND, BORDER, DESIGN_HEIGHT, DESIGN_WIDTH, FOREGROUND, PAGE_WIDTH, WARNING,
@@ -36,8 +37,8 @@ from infrastructure.desktop_actions import PyAutoGUIDesktopActions
 from infrastructure.screen_capture import MSSScreenCapture
 from infrastructure.windows_clipboard import clear_matching_credentials
 from infrastructure.windows_local_license import LocalLicense, WindowsLocalLicense
-from infrastructure.windows_ocr import locate_answer, matching_option
-from infrastructure.windows_quiz import Question, locate_question
+from infrastructure.windows_ocr import locate_answer
+from infrastructure.windows_quiz import Question, locate_question, selection_state
 from local_license import ACTIVATION_USES, RECHARGE_USES, verify_code
 from premium_protocol import APP_NAME, MAX_ANSWER_LENGTH, Analysis, Mode
 
@@ -263,15 +264,14 @@ def target_pixel(capture: ScreenCapture, x: int, y: int) -> Point:
 def analyze_question(
     provider: GeminiAnalysis | OpenAIAnalysis, capture: ScreenCapture, mode: Mode, question: Question | None,
 ) -> Analysis:
-    if mode == "write" and question and question.text:
-        x, y = question.targets[0].center(capture)
-        return Analysis(
-            action="write", answer=provider.write_text(question.text)[:MAX_ANSWER_LENGTH].strip(),
-            explanation="", x=x, y=y,
-        )
-
-    view = question.crop(capture) if question else capture
-    result = provider(view.image_bytes, mode)
+    text = question.text if question else ""
+    labels = tuple(c.name for c in question.targets) if question and mode == "select" else ()
+    text_only = mode == "write" and bool(text)
+    view = question.crop(capture) if question and not text_only else capture
+    result = review_exercise(
+        provider, mode, image=None if text_only else view.image_bytes, text=text, anchored=question is not None,
+        labels=labels,
+    )
     if result.action == "none":
         return result
     if result.action != mode:
@@ -282,13 +282,27 @@ def analyze_question(
             return result
         x, y = question.targets[0].center(capture)
     else:
-        match = matching_option(result.answer, [c.name for c in question.targets]) if question else None
+        match = matching_option(result.answer, labels)
         if match is not None:
             x, y = question.targets[match].center(capture)
         else:
-            x, y = locate_answer(view, result.answer, result.x, result.y)
+            missing = "No pude confirmar la opción en pantalla. Acerca el ejercicio y vuelve a intentarlo."
+            if labels and all(labels):
+                return abstain(missing)
+            position = locate_answer(view, result.answer, result.x, result.y)
+            if position is None:
+                return abstain(missing)
+            x, y = position
             if question:
-                y = round((question.top * 1000 + y * view.screen_height) / capture.screen_height)
+                px = x * capture.screen_width / 1000
+                py = question.top + y * view.screen_height / 1000
+                controls = [
+                    c for c in question.targets if not c.name
+                    and c.top - 3 <= py <= c.bottom + 3 and c.left - 8 <= px <= c.right + 8
+                ]
+                if len(controls) != 1:
+                    return abstain(missing)
+                x, y = controls[0].center(capture)
     return result.model_copy(update={"x": x, "y": y})
 
 
@@ -365,6 +379,7 @@ class EvaDestroyer:
             APP_NAME, self.skull, APP_NAME,
             pystray.Menu(
                 pystray.MenuItem("Abrir panel", lambda: self.events.put(("show", None)), default=True),
+                pystray.MenuItem("Abrir carpeta de apuntes", lambda: self.events.put(("notes", None))),
                 pystray.MenuItem("Salir", lambda: self.events.put(("exit", None))),
             ),
         )
@@ -489,6 +504,14 @@ class EvaDestroyer:
     def open_support(self) -> None:
         if not webbrowser.open_new_tab(SUPPORT_URL):
             self.feedback(f"Abre Instagram y busca {SUPPORT_HANDLE}.", "Error.TLabel")
+
+    def open_notes(self) -> None:
+        folder = self.vault.path.parent / "apuntes"
+        try:
+            folder.mkdir(exist_ok=True)
+            os.startfile(folder)
+        except OSError:
+            self.report_hotkey_issue("No se pudo abrir la carpeta de apuntes.")
 
     def credential(self, title: str) -> ttk.Entry:
         ttk.Label(self.form, text=title).pack(anchor="w")
@@ -672,6 +695,8 @@ class EvaDestroyer:
                     return
                 if event == "show":
                     self.show()
+                elif event == "notes":
+                    self.open_notes()
                 elif event == "hotkey":
                     self.on_hotkey(value)
                 elif event in ("shortcuts", "shortcuts_saved"):
@@ -711,8 +736,8 @@ class EvaDestroyer:
         except ValueError as exc:
             self.report_hotkey_issue(str(exc))
             return
-        self.feedback("Analizando el ejercicio…")
-        self.tray.title = f"{APP_NAME} · Analizando el ejercicio…"
+        self.feedback("Resolviendo y verificando el ejercicio…")
+        self.tray.title = f"{APP_NAME} · Verificando el ejercicio…"
 
         def analyze_and_apply() -> tuple[LocalLicense, str, bool]:
             if self.stop.is_set() or Window.foreground() != window:
@@ -727,13 +752,15 @@ class EvaDestroyer:
             except Exception as exc:
                 raise ValueError(f"{provider_error_message(provider.name, exc)} Tu saldo se conservó.") from exc
 
+            if result.action == "none":
+                return state, f"{result.explanation or 'Sin respuesta confirmada.'} Tu saldo se conservó.", True
+            try:
+                outcome = self.apply_answer(window, capture, mode, result, question)
+            except Exception as exc:
+                return state, f"{exc} Tu saldo se conservó.", True
             updated = replace(state, remaining=state.remaining - 1)
             self.vault.save(updated)
-            try:
-                outcome = self.apply_answer(window, capture, mode, result)
-            except Exception as exc:
-                return updated, str(exc), True
-            return updated, outcome, result.action == "none"
+            return updated, outcome, False
 
         def finished(result: tuple[LocalLicense, str, bool]) -> None:
             self.license, outcome, notify = result
@@ -747,7 +774,9 @@ class EvaDestroyer:
 
         self.run(analyze_and_apply, finished)
 
-    def apply_answer(self, window: Window, capture: ScreenCapture, mode: Mode, result: Analysis) -> str:
+    def apply_answer(
+        self, window: Window, capture: ScreenCapture, mode: Mode, result: Analysis, question: Question | None = None,
+    ) -> str:
         if result.action == "none":
             return result.explanation or "No se encontró una respuesta para el ejercicio."
         if result.action != mode or result.x is None or result.y is None:
@@ -759,13 +788,30 @@ class EvaDestroyer:
         latest = self.capture.capture_primary(bounds=window.bounds)
         if not target_unchanged(capture, latest, x, y, mode):
             raise ValueError("El destino cambió. Vuelve a pulsar el atajo.")
+        if question and mode == "select":
+            # Durante las revisiones puede cambiar el texto aunque el botón conserve su posición.
+            if question.crop(capture).image_bytes != question.crop(latest).image_bytes:
+                raise ValueError("La pregunta cambió. Vuelve a pulsar el atajo.")
         if self.stop.is_set() or Window.foreground() != window:
             raise ValueError("La ventana cambió. Vuelve a pulsar el atajo.")
 
         point = target_pixel(capture, x, y)
         if mode == "write":
-            return self.actions.write(WriteRequest(point, result.answer, ""))
-        return self.actions.click(ClickRequest(point, ""))
+            outcome = self.actions.write(WriteRequest(point, result.answer, ""))
+            if not outcome.startswith("Respuesta escrita en"):
+                raise ValueError(outcome)
+            return outcome
+        outcome = self.actions.click(ClickRequest(point, ""))
+        if not outcome.startswith("Clic izquierdo ejecutado"):
+            raise ValueError(outcome)
+        if self.stop.wait(0.12) or Window.foreground() != window:
+            raise ValueError("Cambió la ventana después del clic. Comprueba la selección.")
+        marked = selection_state(window.handle, latest, result.answer, x, y)
+        if marked is False:
+            raise ValueError("Windows no confirmó que se marcara la opción esperada. Revisa la selección.")
+        if marked is None:
+            return "Clic realizado. Comprueba la selección en pantalla."
+        return "Selección verificada."
 
 
 def license_verifier() -> Ed25519PublicKey:

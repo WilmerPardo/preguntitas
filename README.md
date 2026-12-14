@@ -4,6 +4,24 @@ Agente local para Windows que observa la pantalla, identifica una pregunta visib
 
 ## EvaDestroyer para Windows
 
+### Verificación de respuestas en la versión 1.4.0
+
+La aplicación de Windows hace dos consultas independientes al mismo modelo. La segunda vuelve a resolver el ejercicio con otras instrucciones y recibe los fragmentos pertinentes de los apuntes cuando los hay. La primera propuesta permanece oculta durante esa revisión.
+
+Si hay dudas o las respuestas difieren, Gemini 4 Hydrogen o GPT-6.1 Terra revisa las propuestas según el proveedor activado. El programa solo actúa si la revisión confirma una de ellas. Si ambas consultas se abstienen, tampoco hace clic. Las preguntas que requieren marcar varias casillas quedan para revisión manual.
+
+La aplicación comprueba el texto de la opción con los controles de Windows o con el reconocimiento de texto. Conserva signos, unidades y exponentes. Tras el clic, vuelve a leer la selección cuando Windows lo permite. Si el sitio oculta el estado del botón, comprueba la marca en pantalla.
+
+Cada respuesta aplicada descuenta una consulta de EvaDestroyer. Si la aplicación se abstiene o detecta un error, conserva el saldo. El proveedor puede cobrar las dos o tres llamadas de revisión y los reintentos técnicos según tu plan. La verificación puede tardar más y dos revisiones pueden coincidir en una respuesta incorrecta.
+
+#### Añadir apuntes de una materia
+
+1. Haz clic derecho en el icono de EvaDestroyer junto al reloj y elige **Abrir carpeta de apuntes**.
+2. Guarda tus apuntes como archivos de texto UTF-8 con extensión `.txt` o `.md` en esa carpeta. Se leen en la siguiente consulta sin reiniciar. La app admite hasta 512 KB por archivo y lee hasta 4 MB de esa carpeta, en orden alfabético.
+3. Retira los archivos que ya no quieras consultar. El instalador también incluye los apuntes del proyecto de minería de datos y arquitectura.
+
+La búsqueda se realiza localmente. El programa puede enviar al proveedor de IA hasta tres fragmentos relevantes, con un máximo total de 2400 caracteres por llamada, además del enunciado o la captura. Añade solo material que puedas compartir con el proveedor. La versión instalable no necesita un índice de Chroma ni usa el buscador web del agente MCP.
+
 ### Instalar y activar
 
 1. Envía `dist/EvaDestroyer-WhatsApp.zip` por WhatsApp. El cliente extrae el ZIP y abre `EvaDestroyer-Instalador.exe` en Windows de 64 bits.

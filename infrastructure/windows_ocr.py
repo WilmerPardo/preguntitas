@@ -1,8 +1,6 @@
 """Locate answer labels in the same screenshot sent for analysis."""
 
 import io
-import re
-import unicodedata
 
 from PIL import Image
 from winrt.runtime import ApartmentType, init_apartment, uninit_apartment
@@ -10,42 +8,36 @@ from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
 from winrt.windows.media.ocr import OcrEngine
 from winrt.windows.storage.streams import DataWriter
 
+from domain.answers import same_option
 from domain.models import ScreenCapture
 
 
-OPTION_PREFIX = re.compile(r"^\s*(?:[a-z]|\d+)[.)]\s+", re.IGNORECASE)
+def confirmed_line(lines, capture: ScreenCapture, answer: str, x: int, y: int) -> tuple[int, int] | None:
+    """Exigir una etiqueta única y en la misma fila que el botón indicado."""
+    matches = []
+    for line in lines:
+        if not same_option(answer, line.text.lstrip("○◯◉☐ ")):
+            continue
+        words = list(line.words)
+        if not words:
+            continue
+        box = words[0].bounding_rect
+        center = box.y + box.height / 2
+        if abs(center - y * capture.sent_height / 1000) > max(8, box.height):
+            continue
+        dx = box.x - x * capture.sent_width / 1000
+        if not -box.width <= dx <= max(65, box.height * 5):
+            continue
+        matches.append((x, round(center * 1000 / capture.sent_height)))
+    return matches[0] if len(matches) == 1 else None
 
 
-def normalized_words(text: str) -> list[str]:
-    decomposed = unicodedata.normalize("NFKD", text.casefold())
-    plain = "".join(char for char in decomposed if not unicodedata.combining(char))
-    return re.findall(r"\w+", plain)
-
-
-def matching_option(answer: str, labels: list[str]) -> int | None:
-    """Usa una coincidencia inequívoca dentro de la pregunta actual."""
-    for strip_prefix in (False, True):
-        def clean(text: str) -> list[str]:
-            return normalized_words(OPTION_PREFIX.sub("", text) if strip_prefix else text)
-
-        expected = clean(answer)
-        matches = [index for index, label in enumerate(labels) if expected and clean(label) == expected]
-        if len(matches) == 1:
-            return matches[0]
-    return None
-
-
-def locate_answer(capture: ScreenCapture, answer: str, x: int, y: int) -> tuple[int, int]:
-    expected = normalized_words(answer)
-    if not expected:
-        return x, y
-    expected_label = normalized_words(OPTION_PREFIX.sub("", answer))
-
+def locate_answer(capture: ScreenCapture, answer: str, x: int, y: int) -> tuple[int, int] | None:
     init_apartment(ApartmentType.MULTI_THREADED)
     try:
         engine = OcrEngine.try_create_from_user_profile_languages()
         if engine is None or max(capture.sent_width, capture.sent_height) > OcrEngine.max_image_dimension:
-            return x, y
+            return None
         with Image.open(io.BytesIO(capture.image_bytes)) as image, DataWriter() as writer:
             writer.write_bytes(image.convert("RGBA").tobytes("raw", "BGRA"))
             buffer = writer.detach_buffer()
@@ -54,25 +46,8 @@ def locate_answer(capture: ScreenCapture, answer: str, x: int, y: int) -> tuple[
         ) as bitmap:
             result = engine.recognize_async(bitmap).get()
 
-        candidates = []
-        for line in result.lines:
-            exact = normalized_words(line.text) == expected
-            label_matches = expected_label and normalized_words(OPTION_PREFIX.sub("", line.text)) == expected_label
-            words = list(line.words)
-            if not words or not (exact or label_matches):
-                continue
-            first = words[0].bounding_rect
-            label_left = round(first.x * 1000 / capture.sent_width)
-            label_center = round((first.x + first.width / 2) * 1000 / capture.sent_width)
-            center_y = round((first.y + first.height / 2) * 1000 / capture.sent_height)
-            # Keep the model's control position when it's immediately beside this label.
-            click_x = x if label_left - 60 <= x <= label_center else label_center
-            candidates.append((abs(center_y - y), not exact, click_x, center_y))
-        if not candidates:
-            return x, y
-        _, _, click_x, click_y = min(candidates)
-        return click_x, click_y
+        return confirmed_line(result.lines, capture, answer, x, y)
     except OSError:
-        return x, y
+        return None
     finally:
         uninit_apartment()

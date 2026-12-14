@@ -13,6 +13,7 @@ from typing import Literal
 import comtypes.client
 from PIL import Image
 
+from domain.answers import same_option
 from domain.models import ScreenCapture
 from premium_protocol import Mode
 
@@ -20,6 +21,7 @@ from premium_protocol import Mode
 QUIZ_PLACEHOLDERS = {"escribe tu respuesta aquí", "write your answer here", "tu respuesta", "your answer"}
 QUESTION_PREFIX = re.compile(r"^(?:(?:pregunta|question)\s+\d+\b[.):\-]?|\d+[.)](?!\d))\s*", re.I)
 POINTS_LABEL = re.compile(r"\d+(?:[.,]\d+)?\s+(?:puntos?|points?)", re.I)
+VISUAL_REFERENCE = re.compile(r"\b(?:figura|imagen|gráfic[oa]|tabla|diagrama|figure|chart|table)s?\b", re.I)
 SCAN_TIMEOUT = 0.25
 scan_in_progress = Lock()
 
@@ -94,7 +96,7 @@ def first_pending(controls: list[Control], height: int, mode: Mode) -> Question 
             return None
         text = QUESTION_PREFIX.sub("", heading.name).strip()
         # Enunciados partidos, imágenes y estados desconocidos requieren análisis visual.
-        if (len(text) > 1500 or targets[0].answered is None or any(
+        if (len(text) > 1500 or VISUAL_REFERENCE.search(text) or targets[0].answered is None or any(
             c.kind == "text" and c is not heading and c.top < targets[0].top
             and not POINTS_LABEL.fullmatch(c.name) for c in block
         )):
@@ -162,26 +164,25 @@ def read_controls(handle: int, capture: ScreenCapture, deadline: float) -> list[
     return controls
 
 
-def locate_question(handle: int, capture: ScreenCapture, mode: Mode) -> Question | None:
+def scan_controls(handle: int, capture: ScreenCapture) -> list[Control] | None:
     if not scan_in_progress.acquire(blocking=False):
         return None
     result = SimpleQueue()
     deadline = monotonic() + SCAN_TIMEOUT
 
     def scan() -> None:
-        question = None
+        controls = None
         try:
             comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
             try:
                 controls = read_controls(handle, capture, deadline)
-                question = first_pending(controls, capture.screen_height, mode)
             finally:
                 comtypes.CoUninitialize()
         except (comtypes.COMError, OSError, LookupError, ValueError, AttributeError):
             pass  # El análisis de imagen sigue disponible sin accesibilidad.
         finally:
             scan_in_progress.release()
-            result.put(question)
+            result.put(controls)
 
     try:
         Thread(target=scan, daemon=True).start()
@@ -189,9 +190,28 @@ def locate_question(handle: int, capture: ScreenCapture, mode: Mode) -> Question
         scan_in_progress.release()
         return None
     try:
-        question = result.get(timeout=max(0, deadline - monotonic()))
+        return result.get(timeout=max(0, deadline - monotonic()))
     except Empty:
         return None
+
+
+def selection_state(handle: int, capture: ScreenCapture, answer: str, x: int, y: int) -> bool | None:
+    """Leer la selección real cuando Windows expone el control tras el clic."""
+    px, py = x * capture.screen_width / 1000, y * capture.screen_height / 1000
+    targets = [
+        item for item in scan_controls(handle, capture) or []
+        if item.kind == "select" and item.left <= px <= item.right and item.top <= py <= item.bottom
+    ]
+    if len(targets) != 1:
+        return None
+    control = targets[0]
+    if control.name and not same_option(answer, control.name):
+        return False
+    return control.answered
+
+
+def locate_question(handle: int, capture: ScreenCapture, mode: Mode) -> Question | None:
+    question = first_pending(scan_controls(handle, capture) or [], capture.screen_height, mode)
     if question == "complete":
         raise ValueError("Ya respondiste las preguntas visibles de este tipo. Desplázate para ver más.")
     return question

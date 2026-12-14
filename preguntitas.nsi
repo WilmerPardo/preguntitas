@@ -70,7 +70,7 @@ Section "${AppTitle}"
     CreateShortcut "$SMPROGRAMS\${AppTitle}.lnk" "$INSTDIR\EvaDestroyer.exe"
     CreateShortcut "$SMSTARTUP\${AppTitle}.lnk" "$INSTDIR\EvaDestroyer.exe" "--background"
     WriteRegStr HKCU "${UninstallKey}" "DisplayName" "${AppTitle}"
-    WriteRegStr HKCU "${UninstallKey}" "DisplayVersion" "1.3.3"
+    WriteRegStr HKCU "${UninstallKey}" "DisplayVersion" "1.4.0"
     WriteRegStr HKCU "${UninstallKey}" "DisplayIcon" "$INSTDIR\EvaDestroyer.exe"
     WriteRegStr HKCU "${UninstallKey}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${UninstallKey}" "UninstallString" '"$INSTDIR\Desinstalar.exe"'
